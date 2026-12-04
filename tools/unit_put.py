@@ -26,6 +26,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs="+")
     ap.add_argument("--to", default="/tmp")
+    ap.add_argument("--keep-part", action="store_true",
+                    help="stop after the verified <name>.part upload; no rename. "
+                         "On some units /tmp spans two filesystems and the FTP "
+                         "rename fails with 'Improper link'.")
     a = ap.parse_args()
     host = os.environ.get("UNIT_HOST", "192.168.1.4")
     user = os.environ.get("UNIT_USER", "root")
@@ -59,6 +63,9 @@ def main():
         if got != want:
             print("FAILED: %s/%s is %s on the unit, expected %d" % (a.to, part, got, want))
             rc = 1; continue
+        if a.keep_part:
+            print("sent %s -> %s/%s (%d B, verified; kept as .part)" % (path, a.to, part, want))
+            continue
         try: f.delete(name)
         except ftplib.all_errors as e: print("note: could not delete old %s: %s" % (name, e))
         try: f.rename(part, name)
