@@ -6,6 +6,22 @@ Env: UNIT_HOST (192.168.1.4), UNIT_USER, UNIT_PASS
 """
 import os, sys, ftplib, argparse, posixpath
 
+def remote_size(f, name):
+    """Size via SIZE, or from a LIST line if the server does not do SIZE."""
+    try:
+        n = f.size(name)
+        if n is not None: return n
+    except ftplib.all_errors: pass
+    lines = []
+    try: f.retrlines("LIST " + name, lines.append)
+    except ftplib.all_errors as e: return "error: %s" % e
+    for l in lines:
+        parts = l.split()
+        if parts and parts[-1] == name:
+            for tok in parts[1:]:
+                if tok.isdigit() and int(tok) > 1000: return int(tok)
+    return "not listed"
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs="+")
@@ -24,13 +40,37 @@ def main():
         try: f.mkd(p)
         except ftplib.error_perm: pass
         f.cwd(p)
+    print("FTP %s, cwd %s" % (host, f.pwd()))
+    f.voidcmd("TYPE I")
+    rc = 0
+    # Write to a fresh name, check the size the server reports, then rename into place
+    # and check again. A STOR over an existing file once "succeeded" here while the
+    # file on the unit stayed the old one, and nothing said so.
     for path in a.files:
         name = posixpath.basename(path)
+        part = name + ".part"
+        want = os.path.getsize(path)
+        try: f.delete(part)
+        except ftplib.all_errors: pass
         with open(path, "rb") as fh:
-            f.storbinary("STOR " + name, fh, blocksize=32768)
-        print("sent %s -> %s/%s (%d B)" % (path, a.to, name, os.path.getsize(path)))
+            reply = f.storbinary("STOR " + part, fh, blocksize=32768)
+        print("STOR %s: %s" % (part, reply))
+        got = remote_size(f, part)
+        if got != want:
+            print("FAILED: %s/%s is %s on the unit, expected %d" % (a.to, part, got, want))
+            rc = 1; continue
+        try: f.delete(name)
+        except ftplib.all_errors as e: print("note: could not delete old %s: %s" % (name, e))
+        try: f.rename(part, name)
+        except ftplib.all_errors as e:
+            print("FAILED: rename %s -> %s: %s" % (part, name, e)); rc = 1; continue
+        got = remote_size(f, name)
+        if got != want:
+            print("FAILED: %s/%s is %s after rename, expected %d" % (a.to, name, got, want))
+            rc = 1; continue
+        print("sent %s -> %s/%s (%d B, verified)" % (path, a.to, name, want))
     f.quit()
-    return 0
+    return rc
 
 if __name__ == "__main__":
     sys.exit(main())
