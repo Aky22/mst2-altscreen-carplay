@@ -946,6 +946,28 @@ static void v_idle_action(const char *why)
  * session going away. Called from the teardown hook, so there is nothing to infer from
  * frame starvation -- which is what made leaving the CarPlay window on the radio look
  * like a disconnect. */
+/* May gen2 send the phone a map command meant for the cockpit (changeMapZoomLevel)?
+ * NULL = yes; otherwise a short reason, for gen2 to log. "On our picture" means our
+ * context is running, is not stepped aside, is showing the phone's stream rather than
+ * the splash, and DisplayManager is capturing the cockpit layer. The last one is the
+ * check the sink itself uses before taking over; FINDINGS notes the capture buffer can
+ * stay set after DisplayManager has stopped, which is acceptable for a gate on a
+ * command that changes nothing on our side. Read from the gen2 control thread without a
+ * lock: plain ints, and a stale answer only lets one harmless command through or holds
+ * one back. */
+const char *vc111_map_gate(void)
+{
+    int capturing = -1;
+    if (v_state != 1) return "cockpit sink not running";
+    if (v_hidden)     return "cockpit sink stepped aside";
+    if (v_splash_on)  return "cockpit shows the splash, not the phone";
+    (void)v_dpy_counter(&capturing);
+    if (capturing != 1)
+        return capturing == 0 ? "DisplayManager is not capturing the cockpit"
+                              : "cockpit display dump unreadable";
+    return NULL;
+}
+
 void vc111_session_gone(void)
 {
     if (v_state != 1) return;

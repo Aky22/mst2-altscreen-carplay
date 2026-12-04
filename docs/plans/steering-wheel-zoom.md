@@ -1,6 +1,22 @@
 # Plan: steering-wheel zoom for the CarPlay map
 
-Status: **planned, nothing implemented.** Written 4 Dec 2026 as a hand-off. Read
+Status: **Step 1 implemented in code, not yet tested in the car. Step 2 not started**
+(it waits on Step 1's car result). Step 1 notes:
+- Builder `command_map_zoom()`, markers handled in `gen2_process_zoom_marker()`
+  (`libaltscreen111_gen2.c`).
+- Gate getter is `vc111_map_gate()` in `alt111_vc111.c`, declared beside the other
+  `vc111_*` entry points in `libaltscreen111_gen2.c`, not in `include/alt111.h`
+  (that header is unchanged upstream; see `src/altscreen111-mst2/UPSTREAM.md`). Besides
+  the capture check it also requires the sink to be running, not stepped aside, and not
+  showing the splash. It returns the reason; a held-back step is logged once per reason,
+  so Step 2's wheel turns over the stock map will not flood the log.
+- Log lines to look for: `gen2 DIAG marker zoom-in zoomDirection=0`,
+  `gen2 DIAG dispatched command=changeMapZoomLevel`,
+  `gen2 DIAG completion command=changeMapZoomLevel status=N`, or
+  `gen2 DIAG marker zoom-in held back: <reason>`.
+- Build warnings unchanged (hook=7, dump=1).
+
+Written 4 Dec 2026 as a hand-off. Read
 [../CLUSTER-ZOOM.md](../CLUSTER-ZOOM.md) first; this plan is the implementation of it.
 
 ## Goal

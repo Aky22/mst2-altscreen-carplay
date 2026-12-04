@@ -339,6 +339,9 @@ static const char *g2_reacquire_marker = "/tmp/mibr-alt111-gen2-reacquire";
 static const char *g2_diag_stop_marker = "/tmp/mibr-alt111-stop-only";
 static const char *g2_diag_show_marker = "/tmp/mibr-alt111-show-only";
 static const char *g2_diag_keyframe_marker = "/tmp/mibr-alt111-keyframe-only";
+/* THIS PROJECT: one step of map zoom on the cockpit per marker (docs/CLUSTER-ZOOM.md). */
+static const char *g2_zoom_in_marker = "/tmp/mibr-alt111-zoom-in";
+static const char *g2_zoom_out_marker = "/tmp/mibr-alt111-zoom-out";
 static const char *g2_resync_enable_marker = "/tmp/mibr-alt111-resync.enabled";
 static const char *g2_resync_arm_marker = "/tmp/mibr-alt111-resync-arm";
 static const char *g2_d2_enable_marker = "/tmp/mibr-alt111-keyframe-policy.enabled";
@@ -412,6 +415,9 @@ int  vc111_wants_data(void);
 /* clean the window off the cockpit once frames stop arriving (phone disconnected) */
 void vc111_idle_tick(void);
 void vc111_session_gone(void);
+/* THIS PROJECT: NULL when the cockpit shows our CarPlay picture, else why not. Gates the
+ * map-zoom markers below. */
+const char *vc111_map_gate(void);
 static int start_capture_server(void);
 
 static void logf_u2(const char *fmt, ...)
@@ -2496,6 +2502,23 @@ static CFMutableDictionaryRef command_force_keyframe(void)
     p_CFRelease(params); return req;
 }
 
+/* THIS PROJECT: one zoom step of the map on the alt screen. zoomDirection is a number
+ * (0 = in, 1 = out), not a string -- set_i64, as updateViewArea's viewAreaIndex.
+ * No ACK and no UI state change, so it goes through the diag dispatcher rather than the
+ * serialized controller. See docs/CLUSTER-ZOOM.md. */
+#define G2_ZOOM_IN  0
+#define G2_ZOOM_OUT 1
+static CFMutableDictionaryRef command_map_zoom(int direction)
+{
+    CFMutableDictionaryRef req=dict_new(), params=dict_new();
+    if(!req||!params){if(req)p_CFRelease(req);if(params)p_CFRelease(params);return NULL;}
+    set_str(req,"type","changeMapZoomLevel");
+    set_str(params,"uuid",g_alt_uuid);
+    set_i64(params,"zoomDirection",(int64_t)direction);
+    { CFStringRef k=s_cf("params"); p_CFDictionarySetValue(req,k,params); p_CFRelease(k); }
+    p_CFRelease(params); return req;
+}
+
 static CFMutableDictionaryRef command_stopui(void)
 {
     CFMutableDictionaryRef req=dict_new(), params=dict_new();
@@ -3013,8 +3036,34 @@ static void gen2_resync_poll(void)
     if(changed) gen2_publish_status();
 }
 
+/* THIS PROJECT: a zoom marker = one zoom step. Touches made between two polls coalesce
+ * into one step. Only sent while the cockpit shows our picture; a held-back step is
+ * logged, once per reason, so it never reads as the phone refusing the command. */
+static void gen2_process_zoom_marker(const char *path, int direction)
+{
+    static const char *last_block;
+    const char *label = direction==G2_ZOOM_IN ? "zoom-in" : "zoom-out";
+    const char *block;
+
+    if(access(path,F_OK)!=0) return;
+    unlink(path);
+    block = vc111_map_gate();
+    if(block){
+        if(block!=last_block)
+            logf_u2("gen2 DIAG marker %s held back: %s (logged once until the reason changes)",
+                    label,block);
+        last_block = block;
+        return;
+    }
+    last_block = NULL;
+    logf_u2("gen2 DIAG marker %s zoomDirection=%d",label,direction);
+    gen2_dispatch_diag_command("changeMapZoomLevel",command_map_zoom(direction));
+}
+
 static void gen2_process_diag_markers(void)
 {
+    gen2_process_zoom_marker(g2_zoom_in_marker,G2_ZOOM_IN);
+    gen2_process_zoom_marker(g2_zoom_out_marker,G2_ZOOM_OUT);
     if(access(g2_diag_keyframe_marker,F_OK)==0){
         unlink(g2_diag_keyframe_marker);
         logf_u2("gen2 DIAG marker keyframe-only");
