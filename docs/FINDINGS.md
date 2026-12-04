@@ -1083,9 +1083,10 @@ last: `updateFeedback` round trips of 15-120 ms right up to the drop. No crash l
 the phone; Waze and Apple Maps alike.
 
 With `/tsd/var/cpvc/alt-off` (library loaded, no alt screen declared) a wireless CarPlay
-adapter that had stopped working since the install connects again. Whether the cable
-drops also stop is not yet tested. If they do, the declaration itself -- not the cockpit
-sink -- is what this phone, or the adapter, cannot live with.
+adapter that had stopped working since the install connects again, and the cable drops
+stop (tested 4 Dec 2026, evening). So the declaration itself -- not the cockpit sink, the
+core lock, SAL, the cable or the other mod -- is what this phone on iOS 27.2.1 cannot
+live with.
 
 ### Deploys that did nothing
 
