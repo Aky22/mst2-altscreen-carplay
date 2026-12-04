@@ -3862,6 +3862,12 @@ static void altscreen111_init(void)
     if(access(g_autoshow_disable_marker,F_OK)==0)g_auto_show=0;
     g_viewareas=env_i("ALTSCREEN111_PARITY_VIEWAREAS",1);
     if(access(g_viewareas_marker,F_OK)==0)g_viewareas=1;
+    /* THIS PROJECT: and off by file, to bisect what iOS 27.2.1 objects to in the
+     * declaration (docs/FINDINGS.md). Wins over the marker above. */
+    if(access(MIBR_PERSIST_DIR "alt-viewareas-off",F_OK)==0){
+        g_viewareas=0;
+        vc111_event("view areas NOT declared: " MIBR_PERSIST_DIR "alt-viewareas-off is present");
+    }
     /* Do not inherit Run117/118 legacy UUID/URL env values in the parity build. */
     env_s("ALTSCREEN111_PARITY_UUID",g_alt_uuid,sizeof(g_alt_uuid),ALT_UUID_DEFAULT);
     env_s("ALTSCREEN111_PARITY_URL",g_alt_url,sizeof(g_alt_url),ALT_URL_DEFAULT);
