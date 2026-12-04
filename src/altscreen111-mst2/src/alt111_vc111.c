@@ -213,6 +213,18 @@ static void v_event(const char *fmt, ...)
     v_append(V_EVENTS, line, V_EVENTS_CAP);
 }
 
+/* The same, for gen2. Added to hunt SAL freezing and restarting: the library load (one
+ * per SAL start, with the pid) and the core-lock timings have to survive the ignition. */
+void vc111_event(const char *fmt, ...)
+{
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt); v_vformat(line, sizeof(line), fmt, ap); va_end(ap);
+    if (!line[0]) return;
+    v_append(V_LOG, line, 0);
+    v_append(V_EVENTS, line, V_EVENTS_CAP);
+}
+
 static uint64_t v_now_us(void)
 {
     struct timespec ts;

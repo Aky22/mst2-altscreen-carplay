@@ -418,7 +418,79 @@ void vc111_session_gone(void);
 /* THIS PROJECT: NULL when the cockpit shows our CarPlay picture, else why not. Gates the
  * map-zoom markers below. */
 const char *vc111_map_gate(void);
+/* THIS PROJECT: a line to the persistent events log (survives the ignition). */
+void vc111_event(const char *fmt, ...) __attribute__((format(printf,1,2)));
 static int start_capture_server(void);
+static uint64_t monotonic_ms(void);
+
+/* THIS PROJECT: SAL freezes and restarts on a unit that runs stock CarPlay fine. One
+ * suspect: g2_core_lock is held across vc111_feed's IPC to mm-renderer, and SAL's own
+ * threads wait on that lock. Measure both sides and put the result in the events log.
+ * Reported: any hold or wait of G2_SLOW_MS or more (at most one line per 5 s per site,
+ * carrying the count and worst case since the last line), plus a summary a minute. */
+#define G2_SLOW_MS 250u
+struct g2_lockstat {
+    const char *what;
+    uint64_t worst, worst_min, last_line, last_min;
+    unsigned slow, slow_min, n_min;
+};
+static struct g2_lockstat g2_ls_feed = { .what = "vc111_feed held core lock" };
+static struct g2_lockstat g2_ls_ctrl = { .what = "SAL SessionControl waited for core lock" };
+
+/* If vc111_feed never returns, the timing above never reports. A monitor thread that
+ * takes no lock watches the start time and says so while it is still stuck -- the line
+ * that matters most if SAL is then killed. Started on the first feed. Written by the
+ * output worker, read here: a torn read on 32-bit ARM can only misreport one line. */
+static volatile uint64_t g2_feed_since_ms;
+static void *g2_feed_monitor(void *arg)
+{
+    uint64_t episode = 0;
+    (void)arg;
+    for (;;) {
+        uint64_t since = g2_feed_since_ms, now;
+        sleep(1);
+        now = monotonic_ms();
+        if (since && since == g2_feed_since_ms && now - since >= 1000u && since != episode) {
+            vc111_event("STUCK vc111_feed in progress for %llu ms, core lock held (pid %d)",
+                        (unsigned long long)(now - since), (int)getpid());
+            episode = since;                    /* once per stuck feed */
+        }
+    }
+    return NULL;
+}
+static void g2_feed_monitor_start(void)
+{
+    static int started;
+    pthread_t t;
+    if (started) return;
+    started = 1;                                /* output worker only: no race */
+    if (pthread_create(&t, NULL, g2_feed_monitor, NULL) == 0) pthread_detach(t);
+    else vc111_event("feed monitor thread could not start");
+}
+
+static void g2_lockstat_note(struct g2_lockstat *s, uint64_t ms)
+{
+    uint64_t now = monotonic_ms();
+    ++s->n_min;
+    if (ms > s->worst_min) s->worst_min = ms;
+    if (ms >= G2_SLOW_MS) {
+        ++s->slow; ++s->slow_min;
+        if (ms > s->worst) s->worst = ms;
+        if (now - s->last_line >= 5000u) {
+            vc111_event("SLOW %s %llu ms (pid %d; %u slow, worst %llu ms since last line)",
+                        s->what, (unsigned long long)ms, (int)getpid(), s->slow,
+                        (unsigned long long)s->worst);
+            s->last_line = now; s->slow = 0; s->worst = 0;
+        }
+    }
+    if (!s->last_min) s->last_min = now;
+    if (now - s->last_min >= 60000u) {
+        vc111_event("lockstat pid %d: %s -- %u calls, %u slow, worst %llu ms",
+                    (int)getpid(), s->what, s->n_min, s->slow_min,
+                    (unsigned long long)s->worst_min);
+        s->last_min = now; s->n_min = 0; s->slow_min = 0; s->worst_min = 0;
+    }
+}
 
 static void logf_u2(const char *fmt, ...)
 {
@@ -1435,10 +1507,15 @@ static void *gen2_output_worker(void *arg)
         capture_mirror_send(copy, (size_t)sent, &ticket);
 
         /* same passive branch: native Type-111 to the cockpit */
+        { uint64_t t0 = monotonic_ms();   /* THIS PROJECT: lock-hold timing */
+        g2_feed_monitor_start();
+        g2_feed_since_ms = t0;
         vc111_feed(copy, (size_t)sent, g2_video.nal_length_size,
                    g2_video.config_valid ? g2_video.config : NULL,
                    g2_video.config_valid ? g2_video.config_length : 0,
                    ticket.idr);
+        g2_feed_since_ms = 0;
+        g2_lockstat_note(&g2_ls_feed, monotonic_ms() - t0); }
 
         arc = alt111_video_advance(&g2_video, &ticket, (size_t)sent);
         delivered_after = g2_video.delivered_aus;
@@ -3365,9 +3442,11 @@ static OSStatus mibr_session_control(AirPlayReceiverSessionRef session, uint32_t
     e=call_stock_session_control(session,flags,command,qualifier,params,outParams);
     c=flight_command_cstr(command,cbuf,sizeof(cbuf));
 
+    { uint64_t t0 = monotonic_ms();   /* THIS PROJECT: SAL-side lock-wait timing */
     pthread_mutex_lock(&g2_core_lock);
     private111_active = g2_control_session ? 1 : 0;
     pthread_mutex_unlock(&g2_core_lock);
+    g2_lockstat_note(&g2_ls_ctrl, monotonic_ms() - t0); }
 
     logf_u2("GEN2 FLIGHT SessionControl exit session=%p command=%s commandRef=%p rc=%d out=%p private111=%d",
             session,c,(void *)command,(int)e,
@@ -3755,6 +3834,8 @@ static void altscreen111_init(void)
     char active_url[384];
     void *setup,*start,*td,*platform,*control;
     signal(SIGPIPE,SIG_IGN);
+    /* THIS PROJECT: one line per SAL start, so restarts are countable after a drive. */
+    vc111_event("LOAD libaltscreen111 into pid %d (SAL started)",(int)getpid());
     g_enabled=env_i("ALTSCREEN111_ENABLED",1);
     g_alt_port=env_i("ALTSCREEN111_PORT",6031);
     g_tee_port=env_i("ALTSCREEN111_TEE_PORT",19820);

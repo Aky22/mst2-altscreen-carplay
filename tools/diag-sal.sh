@@ -71,8 +71,8 @@ echo '== system log, filtered'
 $SLOG" > "$OUT/state.txt" 2>&1 || true
     cat "$OUT/state.txt"
     echo
-    echo "== SAL restarts seen by our own log (library loads / sessions)"
-    grep -n -i -E 'constructor|loaded|RUNNING:|session torn|SINK DISABLED' \
+    echo "== SAL restarts (LOAD = one SAL start), core-lock STUCK/SLOW, teardowns"
+    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|session torn|SINK DISABLED|tearing|heartbeat' \
         "$OUT/altscreen111.log" "$OUT/cpvc_111.log" "$OUT/events.log" 2>/dev/null | tail -40 || true
     echo; echo "Saved in $OUT"
     ;;
