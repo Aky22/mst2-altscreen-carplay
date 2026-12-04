@@ -1063,3 +1063,36 @@ safe area. Comparing configurations needs identical map content, which
 photographs taken minutes apart cannot give. Reading frames through the capture
 mirror on `127.0.0.1:19821` with `alt111-dump`, car stationary and route fixed,
 is the way to do it.
+
+## Second unit, iPhone 18 Pro on iOS 27.2.1: the session drops, and a wireless adapter will not connect
+
+A second car (installed 3 Dec 2026, with xPaiiN/mst2-carplay-vc also installed, which
+turns on iAP2 media library and now playing in `/tsd/var/sal/carplay/iap2.cfg`). Over a
+cable, CarPlay froze on the radio and the cockpit every one to two minutes and came back
+by itself. It was not SAL restarting: one library load across the whole log. It was the
+session being torn down:
+
+    14:23:01.537 GEN2 D2 ARM epoch=1 reason=4 ... watchdog_ms=1000
+    14:23:01.564 gen2 UI command dispatched type=4 request=4 awaiting completion
+    14:23:06.529 GEN2 TEARDOWN entry request=NULL reason=-6753 ...
+
+Six such teardowns in ten minutes, all `reason=-6753` (Apple's `kConnectionErr`, as I remember the codes). In five the phone's
+Type-111 stream had stopped about five seconds earlier, at a steady 30 fps until then,
+and the forceKeyFrame sent in between was never answered. SAL stayed responsive to the
+last: `updateFeedback` round trips of 15-120 ms right up to the drop. No crash logs on
+the phone; Waze and Apple Maps alike.
+
+With `/tsd/var/cpvc/alt-off` (library loaded, no alt screen declared) a wireless CarPlay
+adapter that had stopped working since the install connects again. Whether the cable
+drops also stop is not yet tested. If they do, the declaration itself -- not the cockpit
+sink -- is what this phone, or the adapter, cannot live with.
+
+### Deploys that did nothing
+
+On this unit `/tmp` is on the system disk (`df /tmp` -> `/dev/hd0t177`), so it survives
+reboots, and it behaves as two layers: an FTP `STOR` over the existing
+`/tmp/libaltscreen111.so` reported `226` while the shell kept reading the 3 Dec file, and
+an FTP rename fails with `550 rename: Improper link`. `deploy.sh` then copied the stale
+file and rebooted, so two later builds never ran. Both tools now verify sizes, upload to
+`.part`, install from it, and refuse to reboot on a mismatch. Marker files in `/tmp`
+(`cpvc_off`, zoom markers) may persist across reboots on such a unit.
