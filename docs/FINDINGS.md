@@ -1101,3 +1101,25 @@ an FTP rename fails with `550 rename: Improper link`. `deploy.sh` then copied th
 file and rebooted, so two later builds never ran. Both tools now verify sizes, upload to
 `.part`, install from it, and refuse to reboot on a mismatch. Marker files in `/tmp`
 (`cpvc_off`, zoom markers) may persist across reboots on such a unit.
+
+### What the driver saw settles it: the cockpit froze first
+
+The drops come mostly while driving, far more with Waze than Apple Maps, and on several
+occasions the cockpit map froze while the radio map kept running smoothly, with the drop
+a little later. A phone that had stopped producing would freeze both. Only the Type-111
+path stalling first fits -- and our code had a way to do that:
+
+- the receiver thread takes `g2_core_lock` for every frame it reads off the phone's
+  socket (`gen2_video_submit_au`);
+- the output worker held the same lock across `vc111_feed`, the push to the decoder;
+- that push arms a 300 ms `TimerTimeout`, but the `MsgSendv` wrapper in
+  `alt111_trace.c` ran `access()` first on every 4096th IPC call in SAL, which spends
+  the armed timeout -- leaving the push unbounded.
+
+A slow decode (bigger frames in motion) held the receiver off the socket, the phone's
+alt stream stalled, and the phone dropped the session. Fixed by snapshotting what the
+push needs under the lock and pushing after the unlock, and by moving the trace flag
+checks to a once-a-second thread so the wrapper makes no kernel calls. A decoder that
+cannot keep up now fills the 16-frame queue, which detaches the cockpit consumer until
+the next attach attempt (`g2_attach_retry_ms`, 30 s) -- a paused cockpit, not a dropped
+session. Not road-tested at the time of writing.

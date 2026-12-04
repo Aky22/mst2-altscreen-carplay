@@ -37,7 +37,6 @@ struct _tr_iov { void *base; size_t len; };   /* shodne s QNX iov_t */
 static char tr_buf[TR_BUF];
 static size_t tr_used;
 static int tr_cnt, tr_on, tr_dumped;
-static unsigned tr_tick;
 static pthread_mutex_t tr_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Entirely userspace, no syscalls. Called only for the first TR_MAX mdev messages. */
@@ -76,18 +75,26 @@ static void tr_flush(void)
     fclose(f);
 }
 
-/* cheap periodic state check (once every 4096 calls) */
-static int tr_enabled(void)
+/* THIS PROJECT: no kernel calls in the MsgSendv hot path.
+ *
+ * This used to run access() on every 4096th MsgSendv in the whole of SAL. On QNX a
+ * TimerTimeout() armed by the caller applies to the next blocking kernel call -- which was
+ * then our access(), not the caller's MsgSendv. The cockpit push arms 300 ms and relied
+ * on it; with the timeout spent, a slow decoder held the push indefinitely. SAL's own
+ * timed IPC lost its timeouts the same way. The flag files are now polled once a second
+ * from the gen2 monitor thread (alt111_trace_poll), and the wrapper only reads memory. */
+static volatile int tr_poll_on;
+static int tr_enabled(void) { return tr_poll_on; }
+
+void alt111_trace_poll(void)
 {
-    if ((tr_tick++ & 0xfff) == 0) {
-        tr_on = (access(TR_FLAG, 0) == 0);
-        if (access(TR_DUMP, 0) == 0) {
-            pthread_mutex_lock(&tr_lock);
-            tr_flush();
-            pthread_mutex_unlock(&tr_lock);
-        }
+    tr_poll_on = (access(TR_FLAG, 0) == 0);
+    tr_on = tr_poll_on;
+    if (access(TR_DUMP, 0) == 0) {
+        pthread_mutex_lock(&tr_lock);
+        tr_flush();
+        pthread_mutex_unlock(&tr_lock);
     }
-    return tr_on;
 }
 
 /* we only care about mdev: a name_open connection has the top bit set */

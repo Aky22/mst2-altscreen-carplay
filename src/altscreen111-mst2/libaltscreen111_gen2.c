@@ -434,7 +434,7 @@ struct g2_lockstat {
     uint64_t worst, worst_min, last_line, last_min;
     unsigned slow, slow_min, n_min;
 };
-static struct g2_lockstat g2_ls_feed = { .what = "vc111_feed held core lock" };
+static struct g2_lockstat g2_ls_feed = { .what = "vc111_feed (decoder push, outside the core lock) took" };
 static struct g2_lockstat g2_ls_ctrl = { .what = "SAL SessionControl waited for core lock" };
 
 /* If vc111_feed never returns, the timing above never reports. A monitor thread that
@@ -442,6 +442,7 @@ static struct g2_lockstat g2_ls_ctrl = { .what = "SAL SessionControl waited for 
  * that matters most if SAL is then killed. Started on the first feed. Written by the
  * output worker, read here: a torn read on 32-bit ARM can only misreport one line. */
 static volatile uint64_t g2_feed_since_ms;
+void alt111_trace_poll(void);   /* alt111_trace.c: the flag-file checks, off the hot path */
 static void *g2_feed_monitor(void *arg)
 {
     uint64_t episode = 0;
@@ -449,9 +450,10 @@ static void *g2_feed_monitor(void *arg)
     for (;;) {
         uint64_t since = g2_feed_since_ms, now;
         sleep(1);
+        alt111_trace_poll();
         now = monotonic_ms();
         if (since && since == g2_feed_since_ms && now - since >= 1000u && since != episode) {
-            vc111_event("STUCK vc111_feed in progress for %llu ms, core lock held (pid %d)",
+            vc111_event("STUCK vc111_feed in progress for %llu ms: the decoder is not taking frames (pid %d)",
                         (unsigned long long)(now - since), (int)getpid());
             episode = since;                    /* once per stuck feed */
         }
@@ -1506,21 +1508,40 @@ static void *gen2_output_worker(void *arg)
          */
         capture_mirror_send(copy, (size_t)sent, &ticket);
 
-        /* same passive branch: native Type-111 to the cockpit */
-        { uint64_t t0 = monotonic_ms();   /* THIS PROJECT: lock-hold timing */
-        g2_feed_monitor_start();
-        g2_feed_since_ms = t0;
-        vc111_feed(copy, (size_t)sent, g2_video.nal_length_size,
-                   g2_video.config_valid ? g2_video.config : NULL,
-                   g2_video.config_valid ? g2_video.config_length : 0,
-                   ticket.idr);
-        g2_feed_since_ms = 0;
-        g2_lockstat_note(&g2_ls_feed, monotonic_ms() - t0); }
+        /* THIS PROJECT: the cockpit push no longer runs under g2_core_lock.
+         *
+         * It used to, and the receiver thread takes this lock for every frame it reads
+         * from the phone (gen2_video_submit_au). One slow push to the decoder -- bigger
+         * frames while driving, Waze more than Apple Maps -- held the receiver off the
+         * socket, the phone's Type-111 stream stalled, the cockpit froze while the radio
+         * map ran on, and some seconds later the phone dropped the whole session
+         * (reason -6753). docs/FINDINGS.md.
+         *
+         * `copy` belongs to this thread alone; what vc111_feed needs from the core is
+         * snapshotted here, under the lock, and the push happens after the unlock. A slow
+         * decoder can now only freeze the cockpit, never the phone's stream. */
+        { static uint8_t cfg_snap[ALT111_CODEC_CAP];
+          size_t cfg_len = 0;
+          unsigned nal_len = g2_video.nal_length_size;
+          unsigned idr = ticket.idr;
+          size_t feed_len = (size_t)sent;
+          if (g2_video.config_valid && g2_video.config_length <= sizeof(cfg_snap)) {
+              memcpy(cfg_snap, g2_video.config, g2_video.config_length);
+              cfg_len = g2_video.config_length;
+          }
 
         arc = alt111_video_advance(&g2_video, &ticket, (size_t)sent);
         delivered_after = g2_video.delivered_aus;
         primed_after = g2_video.consumer_primed;
         pthread_mutex_unlock(&g2_core_lock);
+
+        /* same passive branch: native Type-111 to the cockpit, outside the lock */
+          { uint64_t t0 = monotonic_ms();
+            g2_feed_monitor_start();
+            g2_feed_since_ms = t0;
+            vc111_feed(copy, feed_len, nal_len, cfg_len ? cfg_snap : NULL, cfg_len, idr);
+            g2_feed_since_ms = 0;
+            g2_lockstat_note(&g2_ls_feed, monotonic_ms() - t0); } }
 
         if (arc == ALT111_OK && delivered_after > delivered_before) {
             /*
@@ -3894,6 +3915,7 @@ static void altscreen111_init(void)
 #endif
     publish_state(g_enabled ? "initializing" : "disabled");
     if(!g_enabled)return;
+    g2_feed_monitor_start();   /* THIS PROJECT: also polls the trace flags; see alt111_trace.c */
     if(init_api()!=0){
         g_enabled=0;
         publish_state("error");
