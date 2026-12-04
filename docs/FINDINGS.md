@@ -1084,9 +1084,13 @@ the phone; Waze and Apple Maps alike.
 
 With `/tsd/var/cpvc/alt-off` (library loaded, no alt screen declared) a wireless CarPlay
 adapter that had stopped working since the install connects again, and the cable drops
-stop (tested 4 Dec 2026, evening). So the declaration itself -- not the cockpit sink, the
-core lock, SAL, the cable or the other mod -- is what this phone on iOS 27.2.1 cannot
-live with.
+stop (tested 4 Dec 2026, evening). Not SAL, the cable or the other mod, then. But
+`alt-off` removes two things at once: the declaration, and the Type-111 stream our sink
+decodes. The adapter failing at connect, before any video flows, points at the
+declaration; for the cable drops the sink is not yet excluded. `tools/disable.sh` with
+the alt screen declared (phone streams, sink off) separates them. What argues against the
+sink so far: `fail=0` in every heartbeat, and the phone's stream at a steady 30 fps until
+the moment it stopped.
 
 ### Deploys that did nothing
 
