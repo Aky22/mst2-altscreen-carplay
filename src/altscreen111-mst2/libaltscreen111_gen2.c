@@ -3837,6 +3837,13 @@ static void altscreen111_init(void)
     /* THIS PROJECT: one line per SAL start, so restarts are countable after a drive. */
     vc111_event("LOAD libaltscreen111 into pid %d (SAL started)",(int)getpid());
     g_enabled=env_i("ALTSCREEN111_ENABLED",1);
+    /* THIS PROJECT: the same switch as a file, read once per SAL start, so the alt screen
+     * can be left undeclared without editing cpu.conf. With it the phone sees a stock
+     * head unit while the library stays loaded -- the A/B for connection drops. */
+    if(access(MIBR_PERSIST_DIR "alt-off",F_OK)==0){
+        g_enabled=0;
+        vc111_event("alt screen NOT declared: " MIBR_PERSIST_DIR "alt-off is present");
+    }
     g_alt_port=env_i("ALTSCREEN111_PORT",6031);
     g_tee_port=env_i("ALTSCREEN111_TEE_PORT",19820);
     g_capture_port=env_i("ALTSCREEN111_CAPTURE_PORT",19821);
