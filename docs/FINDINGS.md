@@ -1137,3 +1137,21 @@ its own thread and a 12-frame buffer: `vc111_feed` copies and returns, and if th
 fills, it is dropped, a keyframe is requested and frames are discarded until it arrives.
 The idle check and the session-gone teardown run on that thread too, so only it touches
 the mm-renderer context.
+
+### Drops still come with the decoder off the path (5 Dec 2026, second drive)
+
+With the decoder on its own thread: pushes fast (no `decoder push took` line at all),
+SAL's lock waits at most 28 ms -- and still four drops in twenty minutes, each the old
+signature: the phone's alt stream stops (`D2 ARM reason=4`), ~5 s later `-6753`. In that
+window the phone answers none of the forceKeyFrame commands sent for the alt display,
+while the radio map runs on. Either the phone's alt pipeline hangs by itself, or our
+receiver stops reading and the phone's sender (and that display's command handling)
+block behind it. The next build records which: the receiver's phase during any stall
+(waiting in recv vs busy elsewhere) and the bytes left unread in the socket.
+
+Also in that build: on units whose /tmp is on flash, our log and status files move to
+/dev/shmem with symlinks left in /tmp; the status file is rewritten at most once a
+second instead of every 8 frames; `RESYNC CANCEL` is logged once per cancel instead of
+~25 times a second; and the worst log and status write per minute go to events.log.
+Three gen2 queue overflows in this drive happened with the decoder fast, which points at
+the output worker stalling elsewhere -- a flash write is the candidate.

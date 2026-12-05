@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -442,7 +443,48 @@ static struct g2_lockstat g2_ls_ctrl = { .what = "SAL SessionControl waited for 
  * that matters most if SAL is then killed. Started on the first feed. Written by the
  * output worker, read here: a torn read on 32-bit ARM can only misreport one line. */
 static volatile uint64_t g2_feed_since_ms;
-void alt111_trace_poll(void);   /* alt111_trace.c: the flag-file checks, off the hot path */
+void alt111_trace_poll(void);
+
+/* THIS PROJECT: where the stream-111 receiver is. The drops still come after the phone's
+ * alt stream stops for ~5 s, with the decoder off the path and the lock free. The monitor
+ * says, during such a stall, whether the receiver is waiting in recv() -- the phone sent
+ * nothing -- or busy elsewhere while bytes pile up in the socket. Also the worst log and
+ * status-file write per minute: on some units /tmp is on the system flash. */
+enum { RX_IDLE = 0, RX_READ, RX_DECRYPT, RX_SUBMIT, RX_OTHER };
+static const char *const g_rx_names[] = {
+    "idle", "waiting in recv", "decrypting", "in submit (core lock)", "busy outside recv"
+};
+static volatile int g_rx_phase;
+static volatile uint64_t g_rx_since;
+static volatile uint64_t g_io_log_worst, g_io_status_worst;
+static void rx_phase(int phase) { g_rx_since = monotonic_ms(); g_rx_phase = phase; }
+
+static void g2_monitor_rx_io(uint64_t now)
+{
+    static uint64_t rx_episode, rx_last_wait_line, io_last;
+    int ph = g_rx_phase;
+    uint64_t rs = g_rx_since;
+    if (ph != RX_IDLE && rs && now > rs && rs != rx_episode) {
+        uint64_t d = now - rs;
+        int busy = (ph != RX_READ);
+        if ((busy && d >= 500u) ||
+            (!busy && d >= 1000u && now - rx_last_wait_line >= 10000u)) {
+            int fd = g_alt_client, pending = -1;
+            if (fd < 0 || ioctl(fd, FIONREAD, &pending) != 0) pending = -1;
+            vc111_event("RX %s for %llu ms, %d bytes unread in the socket (pid %d)",
+                        g_rx_names[ph], (unsigned long long)d, pending, (int)getpid());
+            rx_episode = rs;
+            if (!busy) rx_last_wait_line = now;
+        }
+    }
+    if (!io_last) io_last = now;
+    if (now - io_last >= 60000u) {
+        vc111_event("io pid %d: worst log write %llu ms, worst status-file write %llu ms",
+                    (int)getpid(), (unsigned long long)g_io_log_worst,
+                    (unsigned long long)g_io_status_worst);
+        g_io_log_worst = 0; g_io_status_worst = 0; io_last = now;
+    }
+}   /* alt111_trace.c: the flag-file checks, off the hot path */
 static void *g2_feed_monitor(void *arg)
 {
     uint64_t episode = 0;
@@ -452,6 +494,7 @@ static void *g2_feed_monitor(void *arg)
         sleep(1);
         alt111_trace_poll();
         now = monotonic_ms();
+        g2_monitor_rx_io(now);
         if (since && since == g2_feed_since_ms && now - since >= 1000u && since != episode) {
             vc111_event("STUCK vc111_feed in progress for %llu ms: the decoder is not taking frames (pid %d)",
                         (unsigned long long)(now - since), (int)getpid());
@@ -510,8 +553,21 @@ static void logf_u2(const char *fmt, ...)
     if (n < 0) return;
     if ((size_t)n >= sizeof(buf) - 2) n = (int)sizeof(buf) - 2;
     buf[n++] = '\n';
-    fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd >= 0) { (void)write(fd, buf, (size_t)n); close(fd); }
+    { static unsigned writes;
+      uint64_t t0 = monotonic_ms(), d;   /* THIS PROJECT: write-stall evidence */
+      fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+      if (fd >= 0) {
+          (void)write(fd, buf, (size_t)n);
+          /* In RAM (see ramfs_redirect) the log must not grow without bound. */
+          if ((++writes & 0x1ffu) == 0u) {
+              struct stat st;
+              if (fstat(fd, &st) == 0 && st.st_size > (off_t)(16L * 1024L * 1024L))
+                  (void)ftruncate(fd, 0);
+          }
+          close(fd);
+      }
+      d = monotonic_ms() - t0;
+      if (d > g_io_log_worst) g_io_log_worst = d; }
 }
 
 static uint64_t monotonic_ms(void)
@@ -1815,7 +1871,9 @@ static void *alt_receiver_thread(void *arg)
     for (;;) {
         AirPlayScreenHeaderCompat h;
         uint8_t *body = NULL;
-        int rr = read_exact(c, &h, sizeof(h));
+        int rr;
+        rx_phase(RX_READ);                 /* THIS PROJECT: see g2_monitor_rx_io */
+        rr = read_exact(c, &h, sizeof(h));
         if (rr <= 0) break;
         if (h.bodySize > MAX_SCREEN_BODY) { logf_u2("reject bodySize=%u", h.bodySize); break; }
         if (h.bodySize) {
@@ -1824,6 +1882,7 @@ static void *alt_receiver_thread(void *arg)
             rr = read_exact(c, body, h.bodySize);
             if (rr <= 0) { free(body); break; }
         }
+        rx_phase(RX_OTHER);
         switch (h.opcode) {
             case K_SCREEN_VIDEO_CONFIG:
                 if (body && h.bodySize) {
@@ -1853,6 +1912,7 @@ static void *alt_receiver_thread(void *arg)
                 break;
             case K_SCREEN_VIDEO_FRAME:
                 if (body && h.bodySize) {
+                    rx_phase(RX_DECRYPT);
                     if (!g_alt_aes_valid || g_aes_ctr_update(&g_alt_aes, body, h.bodySize, body) != K_NO_ERR) {
                         logf_u2("AES-CTR decrypt failed"); free(body); goto done;
                     }
@@ -1862,7 +1922,10 @@ static void *alt_receiver_thread(void *arg)
                     }
                     {
                         int accepted = 0, consumer_attached = 0;
-                        int vrc = gen2_video_submit_au(body, h.bodySize, &accepted, &consumer_attached);
+                        int vrc;
+                        rx_phase(RX_SUBMIT);
+                        vrc = gen2_video_submit_au(body, h.bodySize, &accepted, &consumer_attached);
+                        rx_phase(RX_OTHER);
                         if (accepted) {
                             if (!g_streaming) {
                                 g_streaming = 1;
@@ -1902,6 +1965,7 @@ static void *alt_receiver_thread(void *arg)
         free(body);
     }
 done:
+    rx_phase(RX_IDLE);
     logf_u2("AltScreen stream 111 disconnected");
     clear_video_observer();
     publish_state("disconnected");
@@ -2749,6 +2813,13 @@ static void gen2_publish_status(void)
     char nav_url[384];
     uint64_t d2_pending_due_ms, d2_last_request_ms, d2_last_au_ms;
     uint64_t d2_event_triggers, d2_watchdog_triggers, d2_coalesced;
+    /* THIS PROJECT: at most once a second. It was rewritten every 8 frames from the output
+     * worker -- ~3 KB four times a second, onto the system flash on units whose /tmp is
+     * on disk, where a stalled write can hold the worker long enough to overflow the
+     * 16-frame queue. It is a status file for people and tools; once a second is plenty. */
+    { static uint64_t last; uint64_t now = monotonic_ms();
+      if (last && now - last < 1000u) return;
+      last = now; }
     pthread_mutex_lock(&g2_core_lock);
     cs = g2_control;
     vs = g2_video;
@@ -2814,8 +2885,11 @@ static void gen2_publish_status(void)
     if(n<=0)return;
     if((size_t)n>=sizeof(b))n=(int)sizeof(b)-1;
     pthread_mutex_lock(&g2_status_lock);
-    fd=open(g2_status_path,O_WRONLY|O_CREAT|O_TRUNC,0644);
-    if(fd>=0){(void)write(fd,b,(size_t)n);close(fd);}
+    { uint64_t t0 = monotonic_ms(), d;   /* THIS PROJECT: write-stall evidence */
+      fd=open(g2_status_path,O_WRONLY|O_CREAT|O_TRUNC,0644);
+      if(fd>=0){(void)write(fd,b,(size_t)n);close(fd);}
+      d = monotonic_ms() - t0;
+      if (d > g_io_status_worst) g_io_status_worst = d; }
     pthread_mutex_unlock(&g2_status_lock);
 }
 
@@ -3127,8 +3201,14 @@ static void gen2_resync_poll(void)
                 (unsigned long long)epoch,(unsigned long long)completions,
                 (unsigned long long)idr_at_arm,(unsigned long long)source_idrs);
     }else if(action==ALT111_RESYNC_CANCELLED || (changed && cancels)){
-        logf_u2("GEN2 RESYNC CANCEL epoch=%llu cancels=%llu",
-                (unsigned long long)epoch,(unsigned long long)cancels);
+        /* THIS PROJECT: once per new cancel. `changed && cancels` stays true for good
+         * after the first one, which logged this ~25 times a second. */
+        static uint64_t logged_cancels, logged_epoch;
+        if(cancels!=logged_cancels || epoch!=logged_epoch){
+            logf_u2("GEN2 RESYNC CANCEL epoch=%llu cancels=%llu",
+                    (unsigned long long)epoch,(unsigned long long)cancels);
+            logged_cancels=cancels; logged_epoch=epoch;
+        }
     }
 
     if(changed) gen2_publish_status();
@@ -3849,6 +3929,57 @@ OSStatus AES_CBCFrame_Init(void *ctx, const uint8_t key[16], const uint8_t iv[16
     return e;
 }
 
+/* THIS PROJECT: keep our frequently written files in RAM.
+ *
+ * The code assumes /tmp is RAM, as on the unit it was written for. On some units it is a
+ * directory on the system flash (`df /tmp` -> /dev/hd0t177) and survives reboots, so
+ * every log line and status rewrite went to flash. /tmp itself is left alone -- other
+ * services use it, and changing it means editing boot scripts -- but our own log and
+ * status files are moved to /dev/shmem, QNX's RAM filesystem, with a symlink left at the
+ * old /tmp path so every tool keeps working. Self-tested first; opt out with
+ * MIBR_PERSIST_DIR/ram-logs-off. Persistent events.log and the marker files stay put. */
+static void ramfs_redirect(void)
+{
+    static const char *const files[] = {
+        "/tmp/altscreen111.log", "/tmp/cpvc_111.log", "/tmp/mibr-alt111-gen2.status",
+        "/tmp/mibr-alt111-capture.status", "/tmp/mibr-carplay111.state",
+        "/tmp/mibr-carplay111.heartbeat", NULL
+    };
+    const char *probe = "/dev/shmem/mibr-alt111.probe";
+    struct stat st;
+    int fd, ok = 0, i, moved = 0;
+
+    if (access(MIBR_PERSIST_DIR "ram-logs-off", F_OK) == 0) {
+        vc111_event("RAM logs: off (" MIBR_PERSIST_DIR "ram-logs-off)");
+        return;
+    }
+    fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        close(fd);
+        for (i = 0; i < 2; ++i) {
+            fd = open(probe, O_WRONLY | O_APPEND);
+            if (fd >= 0) { (void)write(fd, "ab", 2); close(fd); }
+        }
+        ok = (stat(probe, &st) == 0 && st.st_size == 4);
+        unlink(probe);
+    }
+    if (!ok) {
+        vc111_event("RAM logs: /dev/shmem failed the append test; files stay in /tmp");
+        return;
+    }
+    for (i = 0; files[i]; ++i) {
+        char target[128];
+        const char *base = strrchr(files[i], '/') + 1;
+        struct stat ls;
+        snprintf(target, sizeof(target), "/dev/shmem/%s", base);
+        if (lstat(files[i], &ls) == 0 && S_ISLNK(ls.st_mode)) { ++moved; continue; }
+        (void)unlink(files[i]);
+        if (symlink(target, files[i]) == 0) ++moved;
+        else vc111_event("RAM logs: symlink %s -> %s failed: %s", files[i], target, strerror(errno));
+    }
+    vc111_event("RAM logs: %d of 6 /tmp log and status files now live in /dev/shmem", moved);
+}
+
 __attribute__((constructor))
 static void altscreen111_init(void)
 {
@@ -3857,6 +3988,7 @@ static void altscreen111_init(void)
     signal(SIGPIPE,SIG_IGN);
     /* THIS PROJECT: one line per SAL start, so restarts are countable after a drive. */
     vc111_event("LOAD libaltscreen111 into pid %d (SAL started)",(int)getpid());
+    ramfs_redirect();
     g_enabled=env_i("ALTSCREEN111_ENABLED",1);
     /* THIS PROJECT: the same switch as a file, read once per SAL start, so the alt screen
      * can be left undeclared without editing cpu.conf. With it the phone sees a stock
