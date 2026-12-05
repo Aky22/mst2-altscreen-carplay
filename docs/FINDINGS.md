@@ -1233,3 +1233,11 @@ until a turn event made gen2 ask -- answered in 110 ms. Now the wait re-asks eve
 
 xPaiiN/mst2-carplay-vc reads iAP2 now-playing metadata (and cover art), which travels
 over the same USB link; it is not a second path for video.
+
+Correction from the driver: after the turn the cockpit showed one frame and froze
+again. The log agrees -- each time a keyframe arrived, the next decoder push blocked
+for ~2 s (2007 ms twice), the 12-slot queue (0.6 s at 20 fps) overflowed, was dropped,
+and the wait for a keyframe began again. Re-asking alone would make that a slideshow,
+so the queue now holds ~3 s (64 frames / 8 MiB): a 2 s hiccup becomes a short lag. The
+slow-push line now says whether the slow frame was a keyframe and how full the queue
+is. Why the renderer blocks for 2 s is still open.

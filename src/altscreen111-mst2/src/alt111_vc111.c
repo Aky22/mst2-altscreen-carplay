@@ -1216,8 +1216,12 @@ static void v_feed_now(const uint8_t *au, size_t n, unsigned nal_len_size,
  * the session-gone teardown. The latter two used to run on the output worker and on SAL's
  * teardown thread, unsynchronised with the feed.
  */
-#define VQ_SLOTS 12                          /* ~0.4 s at 30 fps */
-#define VQ_BYTES (2u * 1024u * 1024u)
+/* ~3 s at 20 fps. The decoder push sometimes blocks for ~2 s right after a keyframe;
+ * with 12 slots (0.6 s at 20 fps) that overflowed, the queue was dropped, and the wait
+ * for the next keyframe started over -- one frame, then frozen again. With room for the
+ * hiccup it shows as a short lag that the decoder then catches up on. */
+#define VQ_SLOTS 64
+#define VQ_BYTES (8u * 1024u * 1024u)
 #define VQ_SLOW_MS 500u
 
 struct vq_item { uint8_t *p; size_t n; unsigned idr; };
@@ -1296,8 +1300,10 @@ static void *vq_thread(void *arg)
             static uint64_t last_line;
             uint64_t now = vq_now_ms();
             if (now - last_line >= 5000u) {
-                v_event("decoder push took %llu ms (frames dropped so far: %lu in %lu bursts)",
-                        (unsigned long long)took, vq_dropped, vq_drop_events);
+                v_event("decoder push took %llu ms (%s frame; %u of %u queued now; frames dropped "
+                        "so far: %lu in %lu bursts)", (unsigned long long)took,
+                        it.idr ? "key" : "normal", vq_count, (unsigned)VQ_SLOTS,
+                        vq_dropped, vq_drop_events);
                 last_line = now;
             }
         }
