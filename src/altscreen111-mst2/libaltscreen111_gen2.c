@@ -14,6 +14,9 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <process.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -476,6 +479,47 @@ static uint16_t sa_port(const struct sockaddr_storage *a)
     return 0;
 }
 
+/* THIS PROJECT: the census showed bytes sent to the phone left unacknowledged for
+ * seconds (tx stuck at 220 on port 5001) while nothing arrived on any stream. A hung app
+ * on the phone still has its TCP acknowledged by the phone's kernel, so the IP link
+ * itself -- USB to the phone -- stopped carrying packets. The system log rolls over
+ * within seconds (Navi), so by the time anyone runs collect the stall is gone from it.
+ * Snapshot the network driver state and the raw system log at the stall instead, into
+ * /dev/shmem/mibr-stall-<time>-<ms>.txt (collect pulls them). At most 6 per SAL start;
+ * MIBR_PERSIST_DIR/stall-snap-off disables it. Runs on the census thread, so a slow
+ * command delays nothing but the next census. */
+static void g2_stall_snapshot(unsigned long long at_ms)
+{
+    static int count;
+    char cmd[700];
+    int pid, st;
+    if (count >= 6 || access(MIBR_PERSIST_DIR "stall-snap-off", F_OK) == 0) return;
+    ++count;
+    snprintf(cmd, sizeof(cmd),
+        "F=/dev/shmem/mibr-stall-%lu-%llu.txt; "
+        "{ date; echo \"== stall %llu ms, SAL pid %d\"; "
+        "echo '== ifconfig -a'; ifconfig -a; "
+        "echo '== nicinfo per interface'; for i in $(ifconfig -l 2>/dev/null); do echo \"-- $i\"; nicinfo $i; done; "
+        "echo '== netstat -an'; netstat -an; "
+        "echo '== netstat -s'; netstat -s; "
+        "echo '== sloginfo, last 800 lines'; sloginfo | tail -800; } > $F 2>&1",
+        (unsigned long)time(NULL), at_ms, at_ms, (int)getpid());
+    {   /* Only stdin/out/err, and a clean environment: SAL's carries LD_PRELOAD, which
+         * would load this library into the shell and every command it runs; SAL's
+         * sockets must not stay open in a child either. */
+        static char *const envp[] = { "PATH=/bin:/usr/bin:/sbin:/usr/sbin:/proc/boot", NULL };
+        char *argv[4];
+        int fd_map[3] = { 0, 1, 2 };
+        struct inheritance inh;
+        memset(&inh, 0, sizeof(inh));
+        argv[0] = "sh"; argv[1] = "-c"; argv[2] = cmd; argv[3] = NULL;
+        pid = spawn("/bin/sh", 3, fd_map, &inh, (char *const *)argv, envp);
+    }
+    if (pid < 0) { vc111_event("stall snapshot: spawn failed: %s", strerror(errno)); return; }
+    (void)waitpid(pid, &st, 0);
+    vc111_event("stall snapshot written (%llu ms into the stall): /dev/shmem/mibr-stall-*", at_ms);
+}
+
 /* Runs in its own detached thread: getsockopt on an fd that is not a socket goes to
  * whichever resource manager owns it, and one that is hung would hang the caller. */
 static volatile int g_census_busy;
@@ -511,6 +555,7 @@ static void *g2_socket_census(void *arg)
                 "; tx not available here",
 #endif
                 line);
+    g2_stall_snapshot(at);
     g_census_busy = 0;
     return NULL;
 }

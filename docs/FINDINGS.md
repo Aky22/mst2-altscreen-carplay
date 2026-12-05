@@ -1179,3 +1179,25 @@ underneath, which explains the two views FTP and the shell had. Our logs were in
 all along. The symlink redirect of the previous build failed (`symlink` refused) after
 first unlinking each file -- deleting the previous SAL instance's log at every start --
 and is removed. The worst log write per minute was mostly 15-130 ms, once 690 ms.
+
+### The link to the phone stops carrying packets (5 Dec 2026, fourth drive)
+
+The socket census caught a drop (14:38:15 UTC). At 1.9 s and ~5 s into the stall:
+
+    [fd20 5000>51771 rx=0 tx=0] [fd23 5001>51772 rx=0 tx=220]
+    [fd27 6031>51773(111) rx=0 tx=0] [fd28 6030>51796 rx=0 tx=0]   (+ fd13, not IP: rx=70)
+
+Nothing waiting unread anywhere: SAL is not behind on any connection. But 220 bytes
+sent to the phone on port 5001 stayed unacknowledged across both snapshots (FIONWRITE
+counts sent-but-unacked bytes). A hung app on the phone still has its TCP acknowledged
+by the phone's kernel, so this is not the phone's CarPlay process stalling with the link
+healthy: the IP link itself -- USB (NCM) between unit and phone -- stopped carrying
+packets in both directions, and ~5-7 s later SAL gives up (-6753). That fits everything
+so far: only with the alt screen declared (a second video stream on the same link),
+worse while driving and with Waze (higher bitrate), and the main map keeps showing its
+last frames until the teardown.
+
+The system log rolls over within seconds (Navi), so the next build snapshots the
+network driver state (ifconfig, nicinfo per interface, netstat -an / -s) and the last
+800 system-log lines at the stall itself into /dev/shmem/mibr-stall-*.txt; collect pulls
+them along with a full sloginfo and a network snapshot.
