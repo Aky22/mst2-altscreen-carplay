@@ -1201,3 +1201,17 @@ The system log rolls over within seconds (Navi), so the next build snapshots the
 network driver state (ifconfig, nicinfo per interface, netstat -an / -s) and the last
 800 system-log lines at the stall itself into /dev/shmem/mibr-stall-*.txt; collect pulls
 them along with a full sloginfo and a network snapshot.
+
+### The stall snapshot was followed by unit restarts; replaced (5 Dec 2026, fifth drive)
+
+Two more stalls, same census signature both times (no unread data anywhere; 228 and 220
+bytes to the phone on port 5001 unacknowledged): three of three now. But after each
+stall snapshot -- a shell spawned from SAL running ifconfig and `sloginfo | tail -800`,
+7-12 s each -- the unit restarted ~40-60 s later. Two of two, and no restarts in four
+earlier drives with the same stalls, so the spawn is treated as the cause; the
+mechanism is unknown (the snapshot files were in RAM and went with the reboot). This
+unit has no `nicinfo` or `netstat` either. Removed; each census now reads every up
+interface's packet, error and drop counters in-process (getifaddrs, looked up with
+dlsym so a missing symbol cannot stop the library loading). The two censuses per stall
+give the delta. No phone-link interface appeared in `ifconfig -a` taken after the
+drive, so it may exist only while the phone is connected.

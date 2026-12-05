@@ -72,9 +72,7 @@ ls -l /tmp/altscreen111.log /tmp/cpvc_111.log /tmp/mibr-* /dev/shmem/ 2>/dev/nul
 echo '== system log, filtered'
 $SLOG; } > \$D/state.txt 2>&1
 sloginfo > \$D/slog.txt 2>&1
-{ ifconfig -a; for i in \$(ifconfig -l 2>/dev/null); do echo \"-- \$i\"; nicinfo \$i; done
-netstat -an; netstat -s; } > \$D/net.txt 2>&1
-for f in /dev/shmem/mibr-stall-*.txt; do [ -f \$f ] && mv \$f \$D/; done
+ifconfig -a > \$D/net.txt 2>&1
 for f in /tsd/var/cpvc/events.log /tsd/var/cpvc/events.log.1 /tmp/altscreen111.log /tmp/cpvc_111.log /dev/shmem/iap2_carplay.log /dev/shmem/drext.log; do
   [ -f \$f ] && cp \$f \$D/ 2>/dev/null
 done
@@ -97,7 +95,7 @@ ls -l \$D") || { echo "$STAGE_OUT"; echo "ABORT: bundling on the unit failed"; e
     cat "$OUT/state.txt" 2>/dev/null
     echo
     echo "== SAL restarts (LOAD = one SAL start), core-lock STUCK/SLOW, receiver stalls, teardowns"
-    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|RX |SOCKETS|stall snapshot|io pid|decoder|session torn|SINK DISABLED|tearing|heartbeat' \
+    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|RX |SOCKETS|IFSTATS|io pid|decoder|session torn|SINK DISABLED|tearing|heartbeat' \
         "$OUT/altscreen111.log" "$OUT/cpvc_111.log" "$OUT/events.log" 2>/dev/null | tail -40 || true
     echo; echo "Saved in $OUT"
     ;;
