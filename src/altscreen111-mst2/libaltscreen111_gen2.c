@@ -13,6 +13,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -449,7 +450,14 @@ void alt111_trace_poll(void);
  * alt stream stops for ~5 s, with the decoder off the path and the lock free. The monitor
  * says, during such a stall, whether the receiver is waiting in recv() -- the phone sent
  * nothing -- or busy elsewhere while bytes pile up in the socket. Also the worst log and
- * status-file write per minute: on some units /tmp is on the system flash. */
+ * status-file write per minute.
+ *
+ * Socket census: during that drop the phone's 2-second /feedback keepalives stop too (the
+ * updateFeedback calls), so its whole control channel goes quiet, not just stream 111.
+ * Either the phone stopped sending, or SAL stopped reading. Twice per stall -- at 1 s and
+ * 4 s -- every connected TCP socket in SAL is listed with its unread (rx) and unsent (tx)
+ * bytes: data waiting on the control socket means SAL is not reading it; unsent data
+ * piling up means the phone is not reading; all zero means the phone went silent. */
 enum { RX_IDLE = 0, RX_READ, RX_DECRYPT, RX_SUBMIT, RX_OTHER };
 static const char *const g_rx_names[] = {
     "idle", "waiting in recv", "decrypting", "in submit (core lock)", "busy outside recv"
@@ -459,9 +467,69 @@ static volatile uint64_t g_rx_since;
 static volatile uint64_t g_io_log_worst, g_io_status_worst;
 static void rx_phase(int phase) { g_rx_since = monotonic_ms(); g_rx_phase = phase; }
 
+static uint16_t sa_port(const struct sockaddr_storage *a)
+{
+    if (a->ss_family == AF_INET) return ntohs(((const struct sockaddr_in *)a)->sin_port);
+#ifdef AF_INET6
+    if (a->ss_family == AF_INET6) return ntohs(((const struct sockaddr_in6 *)a)->sin6_port);
+#endif
+    return 0;
+}
+
+/* Runs in its own detached thread: getsockopt on an fd that is not a socket goes to
+ * whichever resource manager owns it, and one that is hung would hang the caller. */
+static volatile int g_census_busy;
+static void *g2_socket_census(void *arg)
+{
+    unsigned long long at = (unsigned long long)(uintptr_t)arg;
+    char line[1200];
+    size_t off = 0;
+    int fd, n = 0;
+    line[0] = 0;
+    for (fd = 0; fd < 512 && off + 64 < sizeof(line); ++fd) {
+        struct sockaddr_storage la, pa;
+        socklen_t ll = sizeof(la), pl = sizeof(pa), tl;
+        int type = 0, rx = -1, tx = -1;
+        tl = sizeof(type);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM) continue;
+        if (getpeername(fd, (struct sockaddr *)&pa, &pl) != 0) continue;   /* listeners */
+        if (getsockname(fd, (struct sockaddr *)&la, &ll) != 0) continue;
+        if (ioctl(fd, FIONREAD, &rx) != 0) rx = -1;
+#ifdef FIONWRITE
+        if (ioctl(fd, FIONWRITE, &tx) != 0) tx = -1;
+#endif
+        off += (size_t)snprintf(line + off, sizeof(line) - off, " [fd%d %u>%u%s rx=%d tx=%d]",
+                                fd, sa_port(&la), sa_port(&pa),
+                                fd == g_alt_client ? "(111)" : "", rx, tx);
+        ++n;
+    }
+    vc111_event("SOCKETS %llu ms into the stream-111 stall, %d connected TCP (local>peer port, "
+                "rx unread, tx unsent%s):%s", at, n,
+#ifdef FIONWRITE
+                "",
+#else
+                "; tx not available here",
+#endif
+                line);
+    g_census_busy = 0;
+    return NULL;
+}
+
+static void census_start(uint64_t at_ms)
+{
+    pthread_t t;
+    pthread_attr_t at;
+    if (g_census_busy) return;
+    g_census_busy = 1;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &at, g2_socket_census, (void *)(uintptr_t)at_ms) != 0) g_census_busy = 0;
+    pthread_attr_destroy(&at);
+}
+
 static void g2_monitor_rx_io(uint64_t now)
 {
-    static uint64_t rx_episode, rx_last_wait_line, io_last;
+    static uint64_t rx_episode, rx_last_wait_line, io_last, census_late_episode;
     int ph = g_rx_phase;
     uint64_t rs = g_rx_since;
     if (ph != RX_IDLE && rs && now > rs && rs != rx_episode) {
@@ -475,7 +543,14 @@ static void g2_monitor_rx_io(uint64_t now)
                         g_rx_names[ph], (unsigned long long)d, pending, (int)getpid());
             rx_episode = rs;
             if (!busy) rx_last_wait_line = now;
+            if (!busy) census_start(d);
         }
+    }
+    /* Second census, later in the same wait: are the queues growing or still empty? */
+    if (ph == RX_READ && rs && rs == rx_episode && rs != census_late_episode &&
+        now > rs && now - rs >= 4000u) {
+        census_late_episode = rs;
+        census_start(now - rs);
     }
     if (!io_last) io_last = now;
     if (now - io_last >= 60000u) {
@@ -558,7 +633,7 @@ static void logf_u2(const char *fmt, ...)
       fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
       if (fd >= 0) {
           (void)write(fd, buf, (size_t)n);
-          /* In RAM (see ramfs_redirect) the log must not grow without bound. */
+          /* /tmp is RAM (a union over /dev/shmem): the log must not grow without bound. */
           if ((++writes & 0x1ffu) == 0u) {
               struct stat st;
               if (fstat(fd, &st) == 0 && st.st_size > (off_t)(16L * 1024L * 1024L))
@@ -3929,57 +4004,6 @@ OSStatus AES_CBCFrame_Init(void *ctx, const uint8_t key[16], const uint8_t iv[16
     return e;
 }
 
-/* THIS PROJECT: keep our frequently written files in RAM.
- *
- * The code assumes /tmp is RAM, as on the unit it was written for. On some units it is a
- * directory on the system flash (`df /tmp` -> /dev/hd0t177) and survives reboots, so
- * every log line and status rewrite went to flash. /tmp itself is left alone -- other
- * services use it, and changing it means editing boot scripts -- but our own log and
- * status files are moved to /dev/shmem, QNX's RAM filesystem, with a symlink left at the
- * old /tmp path so every tool keeps working. Self-tested first; opt out with
- * MIBR_PERSIST_DIR/ram-logs-off. Persistent events.log and the marker files stay put. */
-static void ramfs_redirect(void)
-{
-    static const char *const files[] = {
-        "/tmp/altscreen111.log", "/tmp/cpvc_111.log", "/tmp/mibr-alt111-gen2.status",
-        "/tmp/mibr-alt111-capture.status", "/tmp/mibr-carplay111.state",
-        "/tmp/mibr-carplay111.heartbeat", NULL
-    };
-    const char *probe = "/dev/shmem/mibr-alt111.probe";
-    struct stat st;
-    int fd, ok = 0, i, moved = 0;
-
-    if (access(MIBR_PERSIST_DIR "ram-logs-off", F_OK) == 0) {
-        vc111_event("RAM logs: off (" MIBR_PERSIST_DIR "ram-logs-off)");
-        return;
-    }
-    fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        close(fd);
-        for (i = 0; i < 2; ++i) {
-            fd = open(probe, O_WRONLY | O_APPEND);
-            if (fd >= 0) { (void)write(fd, "ab", 2); close(fd); }
-        }
-        ok = (stat(probe, &st) == 0 && st.st_size == 4);
-        unlink(probe);
-    }
-    if (!ok) {
-        vc111_event("RAM logs: /dev/shmem failed the append test; files stay in /tmp");
-        return;
-    }
-    for (i = 0; files[i]; ++i) {
-        char target[128];
-        const char *base = strrchr(files[i], '/') + 1;
-        struct stat ls;
-        snprintf(target, sizeof(target), "/dev/shmem/%s", base);
-        if (lstat(files[i], &ls) == 0 && S_ISLNK(ls.st_mode)) { ++moved; continue; }
-        (void)unlink(files[i]);
-        if (symlink(target, files[i]) == 0) ++moved;
-        else vc111_event("RAM logs: symlink %s -> %s failed: %s", files[i], target, strerror(errno));
-    }
-    vc111_event("RAM logs: %d of 6 /tmp log and status files now live in /dev/shmem", moved);
-}
-
 __attribute__((constructor))
 static void altscreen111_init(void)
 {
@@ -3988,7 +4012,6 @@ static void altscreen111_init(void)
     signal(SIGPIPE,SIG_IGN);
     /* THIS PROJECT: one line per SAL start, so restarts are countable after a drive. */
     vc111_event("LOAD libaltscreen111 into pid %d (SAL started)",(int)getpid());
-    ramfs_redirect();
     g_enabled=env_i("ALTSCREEN111_ENABLED",1);
     /* THIS PROJECT: the same switch as a file, read once per SAL start, so the alt screen
      * can be left undeclared without editing cpu.conf. With it the phone sees a stock

@@ -71,7 +71,7 @@ echo '== /tmp and /dev/shmem files of ours'
 ls -l /tmp/altscreen111.log /tmp/cpvc_111.log /tmp/mibr-* /dev/shmem/ 2>/dev/null
 echo '== system log, filtered'
 $SLOG; } > \$D/state.txt 2>&1
-for f in /tsd/var/cpvc/events.log /tsd/var/cpvc/events.log.1 /tmp/altscreen111.log /tmp/cpvc_111.log; do
+for f in /tsd/var/cpvc/events.log /tsd/var/cpvc/events.log.1 /tmp/altscreen111.log /tmp/cpvc_111.log /dev/shmem/iap2_carplay.log /dev/shmem/drext.log; do
   [ -f \$f ] && cp \$f \$D/ 2>/dev/null
 done
 Z=raw; gzip -c \$D/state.txt > \$D/.z 2>/dev/null && [ -s \$D/.z ] && Z=gzip; rm -f \$D/.z \$D/.w

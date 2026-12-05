@@ -1155,3 +1155,27 @@ second instead of every 8 frames; `RESYNC CANCEL` is logged once per cancel inst
 ~25 times a second; and the worst log and status write per minute go to events.log.
 Three gen2 queue overflows in this drive happened with the decoder fast, which points at
 the output worker stalling elsewhere -- a flash write is the candidate.
+
+### The phone's whole session goes quiet, not just the alt stream (5 Dec 2026, third drive)
+
+Three `-6753` drops in ~8 minutes. Before each one the receiver logged
+`RX waiting in recv for 1.5-1.8 s, 0 bytes unread in the socket`: it sat in `recv` with
+nothing queued, so the phone stopped sending stream 111 -- our reader did not stop.
+
+The verbose log shows more. The phone's `/feedback` keepalive (SAL's `updateFeedback`
+SessionControl call, every 2.0 s) arrived 318 times; its only gaps (17-31 s) are exactly
+the three drops, and it stops together with stream 111, ~6.5-8 s before the teardown.
+In the second drop the keepalive due at .12 was already missing at .28, when our first
+forceKeyFrame went out -- so it is not our keyframe request that silences it. Either the
+phone's whole CarPlay session stalls (it only ever happens with the alt screen declared:
+`alt-off` stops the drops), or SAL stops reading the control connection. The next build
+lists every connected TCP socket in SAL, with unread and unsent bytes, at 1 s and 4 s
+into a stall.
+
+Also: `/tmp` on this unit is not plain flash. It is a union with `/dev/shmem` on top --
+`ls` shows the same files with the same sizes in both, and a directory made in one
+appears in the other. New files land in RAM; only files left from before (on flash) sit
+underneath, which explains the two views FTP and the shell had. Our logs were in RAM
+all along. The symlink redirect of the previous build failed (`symlink` refused) after
+first unlinking each file -- deleting the previous SAL instance's log at every start --
+and is removed. The worst log write per minute was mostly 15-130 ms, once 690 ms.
