@@ -3116,9 +3116,12 @@ struct gen2_diag_context {
 static void gen2_diag_completion(OSStatus status, CFDictionaryRef response, void *opaque)
 {
     struct gen2_diag_context *ctx=(struct gen2_diag_context *)opaque;
-    (void)response;
-    logf_u2("gen2 DIAG completion command=%s status=%d",
-            (ctx&&ctx->label)?ctx->label:"<unknown>",(int)status);
+    const char *label=(ctx&&ctx->label)?ctx->label:"<unknown>";
+    logf_u2("gen2 DIAG completion command=%s status=%d response=%s",
+            label,(int)status,response?"present":"none");
+    /* THIS PROJECT: the phone answers changeMapZoomLevel with status 0 and the map does
+     * not move; whatever it put in the reply is the only further clue. */
+    if(response) flight_dump_value(label,"diag.response",(CFTypeRef)response,0);
     if(ctx)free(ctx);
 }
 
