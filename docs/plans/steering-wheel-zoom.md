@@ -2,13 +2,17 @@
 
 Status: **Step 1 tested in the car on 5 Dec 2026: dispatched, status 0, no zoom**
 (outcome 2 below). Four markers, each answered by the phone in 2-6 ms with status 0;
-the cockpit map did not move. Which navigation app was in front is not recorded. The
+the cockpit map did not move -- with Apple Maps and with Waze alike. The
 reply dictionary was discarded; it is now dumped (`GEN2 FLIGHT DUMP
 command=changeMapZoomLevel path=diag.response ...`). Next: repeat parked with Apple
 Maps on the cockpit and read the reply. If that is empty too, the remaining lead is the
 alt screen's declaration: it goes out with `features=0` and no input device, where the
 stock display declares `features=10`. Changing the declaration is the riskier exercise
-this plan stops at. Step 2 not started. Step 1 notes:
+this plan stops at. It is now an opt-in switch for a parked test:
+`/tsd/var/cpvc/mibr-carplay111-alt-features` holding 0..31 replaces the declared value
+(2 = knobs, by Apple's AirPlay numbering as recalled, unverified), logged as
+`alt screen declared with features=N` in events.log; remove the file and cycle the
+ignition to undo. Step 2 not started. Step 1 notes:
 - Builder `command_map_zoom()`, markers handled in `gen2_process_zoom_marker()`
   (`libaltscreen111_gen2.c`).
 - Gate getter is `vc111_map_gate()` in `alt111_vc111.c`, declared beside the other

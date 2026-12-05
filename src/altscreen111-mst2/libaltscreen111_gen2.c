@@ -1250,6 +1250,36 @@ static CFMutableDictionaryRef clone_without_111(CFDictionaryRef request)
  * choose stream 111. The reference replaces enabledFeatures with
  * ["altScreen","viewAreas"] rather than waiting for a 111 request.
  */
+/* THIS PROJECT: zoom experiment. changeMapZoomLevel is answered with status 0 and the
+ * map does not move, with Apple Maps and Waze alike. The alt screen is declared with
+ * features=0 (no controls); the stock display declares 10. In Apple's AirPlay display
+ * features, 2 is knobs (4 low- and 8 high-fidelity touch, 16 touchpad) -- a screen
+ * without knobs may well have its zoom ignored. Opt-in: a number 0..31 in this file
+ * replaces the declared value. Read once per SAL start; remove the file and cycle the
+ * ignition to undo. The declaration is what the phone is most sensitive to, so try it
+ * parked. */
+static const char *g_alt_features_path = MIBR_PERSIST_DIR "mibr-carplay111-alt-features";
+static unsigned alt_declared_features(unsigned dflt)
+{
+    char b[16];
+    int fd, v;
+    ssize_t n;
+    fd=open(g_alt_features_path,O_RDONLY);
+    if(fd<0)return dflt;
+    n=read(fd,b,sizeof(b)-1);
+    close(fd);
+    if(n<=0)return dflt;
+    b[n]='\0';
+    v=atoi(b);
+    if(v<0||v>31){
+        logf_u2("GEN2 alt features override ignored: '%s' is not 0..31",b);
+        return dflt;
+    }
+    vc111_event("alt screen declared with features=%d (from %s; default %u)",
+                v,g_alt_features_path,dflt);
+    return (unsigned)v;
+}
+
 static int current_advertised_fps(void)
 {
     char b[16];
@@ -2661,6 +2691,7 @@ CFDictionaryRef AirPlayCopyServerInfo(AirPlayReceiverSessionRef session, CFArray
     CFArrayRef old=NULL;
     CFMutableArrayRef displays=NULL;
     int advertised_fps=current_advertised_fps();
+    unsigned alt_features=g2_profile.features;
 
     if(!g_real_serverinfo)g_real_serverinfo=(fn_serverinfo_t)sym_next("AirPlayCopyServerInfo");
     if(!g_real_serverinfo){
@@ -2731,7 +2762,8 @@ CFDictionaryRef AirPlayCopyServerInfo(AirPlayReceiverSessionRef session, CFArray
          */
         set_i64(alt,"type",(int64_t)g2_profile.type);
         set_i64(alt,"maxFPS",(int64_t)advertised_fps);
-        set_i64(alt,"features",(int64_t)g2_profile.features);
+        alt_features=alt_declared_features(g2_profile.features);
+        set_i64(alt,"features",(int64_t)alt_features);
         set_i64(alt,"widthPixels",(int64_t)g2_profile.width);
         set_i64(alt,"heightPixels",(int64_t)g2_profile.height);
         set_i64(alt,"widthPhysical",(int64_t)g2_profile.width_mm);
@@ -2745,7 +2777,7 @@ CFDictionaryRef AirPlayCopyServerInfo(AirPlayReceiverSessionRef session, CFArray
         p_CFDictionarySetValue(info,kdisplays,displays);
         logf_u2("GEN2 /info ready: root=altScreen%s type=%u maxFPS=%u features=%u input=none geometry=%ux%u physical=%ux%u uuid=%s url=%s",
                 g_viewareas?"+viewAreas":"",
-                g2_profile.type,(unsigned)advertised_fps,g2_profile.features,
+                g2_profile.type,(unsigned)advertised_fps,alt_features,
                 g2_profile.width,g2_profile.height,g2_profile.width_mm,g2_profile.height_mm,
                 g_alt_uuid,active_url);
     }else{
