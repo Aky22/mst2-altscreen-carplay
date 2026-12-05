@@ -1326,7 +1326,26 @@ void vc111_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
     if (!vq_started) return;
 
     pthread_mutex_lock(&vq_lock);
-    if (vq_need_idr && !idr) { ++vq_dropped; pthread_mutex_unlock(&vq_lock); return; }
+    if (vq_need_idr && !idr) {
+        /* Waiting for a keyframe. Keep asking: one request was once never answered, and
+         * with only that one the cockpit stayed frozen for 3 minutes (4000 frames
+         * dropped) until an unrelated turn event happened to ask again -- the phone
+         * then answered in 110 ms. Every 1.5 s, rate-limited log. */
+        static uint64_t last_reask, last_line;
+        uint64_t now = vq_now_ms();
+        unsigned long dropped = ++vq_dropped;
+        pthread_mutex_unlock(&vq_lock);
+        if (now - last_reask >= 1500u) {
+            last_reask = now;
+            v_ask_keyframe();
+            if (now - last_line >= 10000u) {
+                last_line = now;
+                v_event("still waiting for a keyframe: asked again (frames dropped so far: %lu)",
+                        dropped);
+            }
+        }
+        return;
+    }
     if (idr) vq_need_idr = 0;
     if (vq_count == VQ_SLOTS || vq_bytes + n > VQ_BYTES) {
         /* The decoder is behind. Drop what is queued and restart on a keyframe. */

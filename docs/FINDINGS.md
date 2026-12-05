@@ -1215,3 +1215,21 @@ interface's packet, error and drop counters in-process (getifaddrs, looked up wi
 dlsym so a missing symbol cannot stop the library loading). The two censuses per stall
 give the delta. No phone-link interface appeared in `ifconfig -a` taken after the
 drive, so it may exist only while the phone is connected.
+
+### At 20 fps the link stalls are gone; the freeze was our keyframe wait (5 Dec 2026, sixth drive)
+
+With `mibr-carplay111-fps` = 20: two logged rides (~28 min), not one stream-111 stall --
+no `RX waiting`, no `SOCKETS` line -- against three in eight minutes at 30 fps. That
+supports the load explanation: the USB link stalls when the second video stream pushes
+the total too high. The one `-6753` (end of ride 2) came 5 s after the main stream was
+torn down and set up again (`reason=0`, then `setUpStreams 110`), not after a stall.
+
+Ride 2's cockpit was frozen for minutes for a different reason. The decoder thread fell
+behind once (pushes of 2-4 s), dropped its queue and asked for a keyframe; that request
+(forceKeyFrame at .069) never completed, and `vc111_feed` then discarded every frame
+waiting for a keyframe without asking again. The phone sent none for ~3 minutes
+(`source_idrs` stuck at 9; 104 -> 4008 frames dropped; `sent` +12 in three minutes)
+until a turn event made gen2 ask -- answered in 110 ms. Now the wait re-asks every 1.5 s.
+
+xPaiiN/mst2-carplay-vc reads iAP2 now-playing metadata (and cover art), which travels
+over the same USB link; it is not a second path for video.
