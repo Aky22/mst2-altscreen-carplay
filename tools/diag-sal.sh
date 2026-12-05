@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Evidence for "CarPlay on the head unit freezes after a minute or two and restarts".
-# Read-only on the unit: nothing here changes a file or a process there.
+# Read-only on the unit, except collect's temporary bundle in /dev/shmem, removed after.
 #
 #   tools/diag-sal.sh collect          once: persisted logs, system log, SAL's restart
-#                                      policy, crash dumps, memory -- run this FIRST
+#                                      policy, crash dumps, memory -- run this FIRST.
+#                                      Bundled and gzipped on the unit, pulled over FTP.
 #   tools/diag-sal.sh watch [min] [s]  sample SAL every [s] seconds (10) for [min]
 #                                      minutes (8): pid, threads, heap, fds, free RAM.
 #                                      A pid change = SAL was restarted; a snapshot is
@@ -48,31 +49,51 @@ echo '== /tmp/cpvc_111.log tail'; tail -25 /tmp/cpvc_111.log 2>/dev/null" > "$f"
 
 case "${1:-collect}" in
 collect)
-    echo "== persisted event log (survives ignition)"
-    tools/unit_get.py /tsd/var/cpvc/events.log "$OUT/events.log" || echo "  none"
-    tools/unit_get.py /tsd/var/cpvc/events.log.1 "$OUT/events.log.1" 2>/dev/null || true
-    echo "== /tmp logs (survive a SAL restart, not a unit reboot)"
-    for f in altscreen111.log cpvc_111.log; do
-        tools/unit_get.py "/tmp/$f" "$OUT/$f" || echo "  /tmp/$f is not there"
-    done
-    echo "== state"
-    u "echo '== uptime / date'; date; pidin info | head -3
+    # Telnet output is slow and FTP is not much faster, so the bytes are cut first: one
+    # telnet call builds a bundle on the unit -- state written to a file there, logs copied,
+    # everything gzipped if the unit has gzip -- then one FTP session pulls it. The bundle
+    # goes to /dev/shmem (RAM; /tmp is flash on some units) and is removed afterwards.
+    echo "== bundling on the unit"
+    STAGE_OUT=$(u --timeout 240 "D=/dev/shmem/mibr-diag
+mkdir -p \$D 2>/dev/null && touch \$D/.w 2>/dev/null || D=/tmp/mibr-diag
+rm -rf \$D; mkdir -p \$D
+{ echo '== uptime / date'; date; pidin info | head -3
 echo '== SAL'; pidin -p $SAL | head -3
 pidin -p $SAL mem | head -4
 echo '== hook loaded?'; pidin -p $SAL mem | grep -i altscreen | head -1
 echo '== SAL block in cpu.conf (restart policy, LD_PRELOAD)'
-grep -n -A25 'service iMX6.SAL' /tsd/etc/system/cpu.conf | head -30
+grep -n 'service iMX6.SAL' /tsd/etc/system/cpu.conf; grep -n -i 'LD_PRELOAD' /tsd/etc/system/cpu.conf
 echo '== crash dumps'
 ls -l /var/dumps /tsd/var/dumps /tmp/*.core /var/log 2>/dev/null | tail -20
 echo '== HMI jar and cluster config'
 ls -l /tsd/hmi/HMI/jar/NavActiveIgnore.jar; ls -l /tsd/var/cpvc/ 2>/dev/null
-echo '== largest processes by heap would need awk; free memory over time is in watch'
+echo '== /tmp and /dev/shmem files of ours'
+ls -l /tmp/altscreen111.log /tmp/cpvc_111.log /tmp/mibr-* /dev/shmem/ 2>/dev/null
 echo '== system log, filtered'
-$SLOG" > "$OUT/state.txt" 2>&1 || true
-    cat "$OUT/state.txt"
+$SLOG; } > \$D/state.txt 2>&1
+for f in /tsd/var/cpvc/events.log /tsd/var/cpvc/events.log.1 /tmp/altscreen111.log /tmp/cpvc_111.log; do
+  [ -f \$f ] && cp \$f \$D/ 2>/dev/null
+done
+Z=raw; gzip -c \$D/state.txt > \$D/.z 2>/dev/null && [ -s \$D/.z ] && Z=gzip; rm -f \$D/.z \$D/.w
+if [ \$Z = gzip ]; then for f in \$D/*; do gzip -f \$f; done; fi
+echo STAGE=\$D Z=\$Z
+for f in \$D/*; do [ -f \$f ] && echo FILE \${f##*/}; done
+ls -l \$D") || { echo "$STAGE_OUT"; echo "ABORT: bundling on the unit failed"; exit 1; }
+    STAGE=$(echo "$STAGE_OUT" | tr -d '\r' | sed -n 's/^STAGE=\([^ ]*\).*/\1/p' | tail -1)
+    FILES=$(echo "$STAGE_OUT" | tr -d '\r' | sed -n 's/^FILE //p')
+    echo "$STAGE_OUT" | tr -d '\r' | grep -v '^FILE ' || true
+    [ -n "$STAGE" ] && [ -n "$FILES" ] || { echo "ABORT: no bundle on the unit"; exit 1; }
+
+    echo "== FTP pull from $STAGE"
+    # shellcheck disable=SC2086
+    tools/unit_get.py --dir "$STAGE" "$OUT" $FILES || echo "  (some files failed, see above)"
+    for g in "$OUT"/*.gz; do [ -f "$g" ] && gunzip -f "$g"; done
+    u "rm -rf $STAGE" >/dev/null 2>&1 || true
+
+    cat "$OUT/state.txt" 2>/dev/null
     echo
-    echo "== SAL restarts (LOAD = one SAL start), core-lock STUCK/SLOW, teardowns"
-    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|session torn|SINK DISABLED|tearing|heartbeat' \
+    echo "== SAL restarts (LOAD = one SAL start), core-lock STUCK/SLOW, receiver stalls, teardowns"
+    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|RX |io pid|RAM logs|decoder|session torn|SINK DISABLED|tearing|heartbeat' \
         "$OUT/altscreen111.log" "$OUT/cpvc_111.log" "$OUT/events.log" 2>/dev/null | tail -40 || true
     echo; echo "Saved in $OUT"
     ;;
