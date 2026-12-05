@@ -1119,7 +1119,21 @@ path stalling first fits -- and our code had a way to do that:
 A slow decode (bigger frames in motion) held the receiver off the socket, the phone's
 alt stream stalled, and the phone dropped the session. Fixed by snapshotting what the
 push needs under the lock and pushing after the unlock, and by moving the trace flag
-checks to a once-a-second thread so the wrapper makes no kernel calls. A decoder that
-cannot keep up now fills the 16-frame queue, which detaches the cockpit consumer until
-the next attach attempt (`g2_attach_retry_ms`, 30 s) -- a paused cockpit, not a dropped
-session. Not road-tested at the time of writing.
+checks to a once-a-second thread so the wrapper makes no kernel calls. 
+
+Driven 5 Dec 2026 with Waze: no drops -- but the cockpit refreshed about once a minute.
+With the timing lines finally on the unit:
+
+    14:21:35.1 consumer attach -> keyframe intent
+    14:21:36   STUCK vc111_feed in progress for 1009 ms
+    14:21:36.2 video AU rc=2 -> consumer reset          (gen2 queue overflow)
+    14:22:24.7 attach ... 14:22:25.6 rc=2 -> reset      (every ~50 s from here)
+
+The push takes up to 2001 ms, worst right after the stream starts, and every push still
+succeeds (`fail=0`): the 300 ms TimerTimeout does not bind on this server. Under the
+lock that stall reached the phone; outside it, it overflowed gen2's 16-frame queue
+(half a second) and the consumer came back only at the next attach. The decoder now has
+its own thread and a 12-frame buffer: `vc111_feed` copies and returns, and if the buffer
+fills, it is dropped, a keyframe is requested and frames are discarded until it arrives.
+The idle check and the session-gone teardown run on that thread too, so only it touches
+the mm-renderer context.
