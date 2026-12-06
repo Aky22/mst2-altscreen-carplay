@@ -1268,3 +1268,26 @@ iOS 27) and the cockpit stream only pushes it over the edge; if not, our stream 
 them. Gen2 frame-queue resets now also go to events.log, so a broken cockpit picture
 (seen after a 90-degree turn, in a ride whose verbose log the reboot wiped) can be
 traced; collect prints the NCM errors per minute.
+
+### Lighter on the head unit: thread priority, no flash writes in the video path, opt-in resolution (6 Dec 2026)
+
+Three changes, from a review of upstream's approach:
+
+- **Our threads run below SAL's.** They inherited SAL's priority (10, round-robin) and
+  competed with it while the CPU sat at 60-100%. Every thread we create now gets SAL's
+  priority minus one, same policy, set at creation from one attribute object computed in
+  the constructor (SAL's thread). `events.log` says `thread priority: ours N, SAL's thread M`.
+  `/tsd/var/cpvc/mibr-alt111-thread-prio` holding 1..63 sets it outright; `0` restores
+  inheriting. QNX mutexes inherit priority, so SAL waiting on our core lock still lifts us.
+- **No flash writes from the video path.** `events.log` is on `/tsd` (flash), and every
+  event was a stat + fopen + append there on the calling thread -- decoder thread, output
+  worker, receiver. Now the caller copies the line into a 64-line ring and a writer thread
+  of ours appends it; a full ring drops and counts, never waits. Only inside SAL: the
+  library is also preloaded into SAL's children, which must stay single-threaded (fork()
+  fails in a multithreaded process on QNX 6.5), so there the old direct write remains.
+  The other files we write (`/tmp/...`) are in RAM.
+- **Opt-in lower resolution.** `/tsd/var/cpvc/mibr-carplay111-scale` holding 50..99
+  declares that percentage of 1010x376 (even numbers; physical size unchanged; safe-area
+  files stay in native pixels and are scaled). 80 gives 808x300, a third fewer pixels for
+  the phone to encode and push. Untested: whether the head unit scales the smaller picture
+  up to the full cockpit window, or shows it smaller.

@@ -201,6 +201,78 @@ static void v_log(const char *fmt, ...)
     if (line[0]) v_append(V_LOG, line, 0);
 }
 
+/* THIS PROJECT: events.log is on the system flash (/tsd), and every event used to be a
+ * stat + fopen + append + fclose there, on whichever thread logged it -- the decoder
+ * thread, the output worker, the stream receiver. A slow flash write then stalled the
+ * video path. Now the calling thread only copies the line into a ring in memory; one
+ * writer thread of its own, below SAL's priority like all of ours, appends it to flash.
+ * The /tmp copy (RAM) is still written directly. If the ring is full the line is dropped
+ * and counted, never waited for. */
+pthread_attr_t *alt111_low_attr(void);   /* libaltscreen111_gen2.c */
+int alt111_in_sal(void);                 /* libaltscreen111_gen2.c */
+#define EV_SLOTS 64
+static char ev_ring[EV_SLOTS][512];
+static unsigned ev_head, ev_count;
+static unsigned long ev_dropped;
+static pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ev_cv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t ev_once = PTHREAD_ONCE_INIT;
+static int ev_thread_ok;
+
+static void *ev_writer(void *arg)
+{
+    static char batch[EV_SLOTS][512];
+    (void)arg;
+    for (;;) {
+        unsigned n = 0, i;
+        unsigned long dropped;
+        pthread_mutex_lock(&ev_lock);
+        while (!ev_count && !ev_dropped) pthread_cond_wait(&ev_cv, &ev_lock);
+        while (ev_count) {
+            memcpy(batch[n++], ev_ring[ev_head], sizeof(batch[0]));
+            ev_head = (ev_head + 1) % EV_SLOTS;
+            --ev_count;
+        }
+        dropped = ev_dropped; ev_dropped = 0;
+        pthread_mutex_unlock(&ev_lock);
+        for (i = 0; i < n; ++i) v_append(V_EVENTS, batch[i], V_EVENTS_CAP);
+        if (dropped) {
+            char line[96];
+            snprintf(line, sizeof(line), "%ld event writer: %lu lines dropped (ring full)\n",
+                     (long)time(NULL), dropped);
+            v_append(V_EVENTS, line, V_EVENTS_CAP);
+        }
+    }
+    return NULL;
+}
+
+static void ev_start(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, alt111_low_attr(), ev_writer, NULL) == 0) {
+        pthread_detach(t);
+        ev_thread_ok = 1;
+    }
+}
+
+static void v_event_line(const char *line)
+{
+    v_append(V_LOG, line, 0);
+    if (!alt111_in_sal()) { v_append(V_EVENTS, line, V_EVENTS_CAP); return; }  /* not SAL: no thread */
+    (void)pthread_once(&ev_once, ev_start);
+    if (!ev_thread_ok) { v_append(V_EVENTS, line, V_EVENTS_CAP); return; }  /* no thread: as before */
+    pthread_mutex_lock(&ev_lock);
+    if (ev_count < EV_SLOTS) {
+        unsigned tail = (ev_head + ev_count) % EV_SLOTS;
+        snprintf(ev_ring[tail], sizeof(ev_ring[0]), "%s", line);
+        ++ev_count;
+    } else {
+        ++ev_dropped;
+    }
+    pthread_cond_signal(&ev_cv);
+    pthread_mutex_unlock(&ev_lock);
+}
+
 /* Use for anything worth having after the car is switched off: every teardown, every
  * watchdog decision, the session coming and going, and the minute heartbeat. */
 static void v_event(const char *fmt, ...)
@@ -209,8 +281,7 @@ static void v_event(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt); v_vformat(line, sizeof(line), fmt, ap); va_end(ap);
     if (!line[0]) return;
-    v_append(V_LOG, line, 0);
-    v_append(V_EVENTS, line, V_EVENTS_CAP);
+    v_event_line(line);
 }
 
 /* The same, for gen2. Added to hunt SAL freezing and restarting: the library load (one
@@ -221,8 +292,7 @@ void vc111_event(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt); v_vformat(line, sizeof(line), fmt, ap); va_end(ap);
     if (!line[0]) return;
-    v_append(V_LOG, line, 0);
-    v_append(V_EVENTS, line, V_EVENTS_CAP);
+    v_event_line(line);
 }
 
 static uint64_t v_now_us(void)
@@ -765,7 +835,7 @@ static void v_logship_kick(void)
     static int started;
     if (started) return;
     started = 1;
-    if (pthread_create(&th, NULL, v_ship_worker, NULL) != 0) {
+    if (pthread_create(&th, alt111_low_attr(), v_ship_worker, NULL) != 0) {
         started = 0;
         v_log("could not start the log shipper thread");
     }
@@ -1315,7 +1385,7 @@ static pthread_once_t vq_once = PTHREAD_ONCE_INIT;
 static void vq_create(void)
 {
     pthread_t t;
-    if (pthread_create(&t, NULL, vq_thread, NULL) == 0) { pthread_detach(t); vq_started = 1; }
+    if (pthread_create(&t, alt111_low_attr(), vq_thread, NULL) == 0) { pthread_detach(t); vq_started = 1; }
     else v_event("decoder thread could not start");
 }
 /* Reached from the output worker and from SAL's teardown thread. */

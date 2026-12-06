@@ -268,6 +268,11 @@ static int g_alt_port = 6031;
 static int g_tee_port = 19820;
 static int g_width = 1010;
 static int g_height = 376;
+/* THIS PROJECT: declared resolution as a percentage of the native 1010x376 (100 = off).
+ * Fewer pixels, less for the phone to encode and push over the USB link, which drops
+ * under load. The cockpit window stays the same size; safe-area files keep native
+ * coordinates and are scaled with it. */
+static int g_scale_pct = 100;
 static int g_width_mm = 200;
 static int g_height_mm = 74;
 static int g_fps = 30;
@@ -424,6 +429,72 @@ void vc111_session_gone(void);
 const char *vc111_map_gate(void);
 /* THIS PROJECT: a line to the persistent events log (survives the ignition). */
 void vc111_event(const char *fmt, ...) __attribute__((format(printf,1,2)));
+
+/* THIS PROJECT: every thread of ours runs below SAL's own threads. They used to inherit
+ * SAL's priority (10, round-robin) and so competed with it for the CPU -- which runs at
+ * 60-100% with CarPlay up -- while SAL also carries the main screen, audio and the
+ * session's keepalives. Ours now get SAL's priority minus one (floor 1), same policy, set
+ * at creation: one attribute object, computed in the constructor, which runs on SAL's
+ * thread. MIBR_PERSIST_DIR/mibr-alt111-thread-prio holding 1..63 sets it outright; 0
+ * there keeps the old behaviour (inherit). Mutexes on QNX inherit priority, so a thread
+ * of ours holding the core lock is still lifted while SAL waits on it. */
+static pthread_attr_t g_low_attr;
+static int g_low_attr_ok = -1;   /* -1 not set up, 0 inherit, 1 explicit */
+static int g_low_prio, g_low_policy;
+
+static void alt111_attr_lower(pthread_attr_t *a)
+{
+    struct sched_param sp;
+    if (g_low_attr_ok != 1 || !a) return;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = g_low_prio;
+    (void)pthread_attr_setinheritsched(a, PTHREAD_EXPLICIT_SCHED);
+    (void)pthread_attr_setschedpolicy(a, g_low_policy);
+    (void)pthread_attr_setschedparam(a, &sp);
+}
+
+static void alt111_low_prio_init(void)
+{
+    struct sched_param sp;
+    int policy = SCHED_RR, cur = 10, want, fd;
+    char b[16];
+    if (g_low_attr_ok != -1) return;
+    g_low_attr_ok = 0;
+    if (pthread_getschedparam(pthread_self(), &policy, &sp) == 0) cur = sp.sched_priority;
+    want = cur > 1 ? cur - 1 : 1;
+    fd = open(MIBR_PERSIST_DIR "mibr-alt111-thread-prio", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, b, sizeof(b) - 1);
+        close(fd);
+        if (n > 0) {
+            int v;
+            b[n] = '\0';
+            v = atoi(b);
+            if (v == 0) {
+                vc111_event("thread priority: inherit (SAL's %d), set by mibr-alt111-thread-prio", cur);
+                return;
+            }
+            if (v >= 1 && v <= 63) want = v;
+        }
+    }
+    if (pthread_attr_init(&g_low_attr) != 0) return;
+    g_low_prio = want;
+    g_low_policy = policy;
+    g_low_attr_ok = 1;
+    alt111_attr_lower(&g_low_attr);
+    vc111_event("thread priority: ours %d, SAL's thread %d (policy %d)", want, cur, policy);
+}
+
+/* 1 once the constructor has found the CarPlay host (SAL). LD_PRELOAD also loads this
+ * library into SAL's children; they must stay single-threaded, since fork() does not work
+ * in a multithreaded process on QNX 6.5. */
+int alt111_in_sal(void) { return g_low_attr_ok != -1; }
+
+/* NULL (inherit) unless set up; for pthread_create, also used from alt111_vc111.c. */
+pthread_attr_t *alt111_low_attr(void)
+{
+    return g_low_attr_ok == 1 ? &g_low_attr : NULL;
+}
 static int start_capture_server(void);
 static uint64_t monotonic_ms(void);
 
@@ -563,6 +634,7 @@ static void census_start(uint64_t at_ms)
     g_census_busy = 1;
     pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    alt111_attr_lower(&at);
     if (pthread_create(&t, &at, g2_socket_census, (void *)(uintptr_t)at_ms) != 0) g_census_busy = 0;
     pthread_attr_destroy(&at);
 }
@@ -624,7 +696,7 @@ static void g2_feed_monitor_start(void)
     pthread_t t;
     if (started) return;
     started = 1;                                /* output worker only: no race */
-    if (pthread_create(&t, NULL, g2_feed_monitor, NULL) == 0) pthread_detach(t);
+    if (pthread_create(&t, alt111_low_attr(), g2_feed_monitor, NULL) == 0) pthread_detach(t);
     else vc111_event("feed monitor thread could not start");
 }
 
@@ -893,6 +965,12 @@ static int load_safearea_from(const char *path, int *x, int *y, int *w, int *h)
     if(sscanf(b,"x=%d\ny=%d\nw=%d\nh=%d",&tx,&ty,&tw,&th)!=4){
         logf_u2("GEN2 SafeArea config invalid path=%s; using full canvas", path);
         return -1;
+    }
+    if(g_scale_pct!=100){       /* THIS PROJECT: files are in native 1010x376 pixels */
+        tx=tx*g_scale_pct/100; ty=ty*g_scale_pct/100;
+        tw=tw*g_scale_pct/100; th=th*g_scale_pct/100;
+        if(tx+tw>g_width)  tw=g_width-tx;
+        if(ty+th>g_height) th=g_height-ty;
     }
 
     if(tx<0||ty<0||tw<1||th<1||tx>=g_width||ty>=g_height||
@@ -1870,7 +1948,7 @@ static int start_tee_server(void)
     g_tee_listen = bind_listener_ipv4(g_tee_port, &actual, 1, 0);
     if (g_tee_listen < 0) { logf_u2("cannot bind renderer tee port %d: %s", g_tee_port, strerror(errno)); return -1; }
     g_tee_port = actual;
-    if (pthread_create(&g_tee_thread, NULL, tee_accept_thread, NULL) != 0) { close(g_tee_listen); g_tee_listen=-1; return -1; }
+    if (pthread_create(&g_tee_thread, alt111_low_attr(), tee_accept_thread, NULL) != 0) { close(g_tee_listen); g_tee_listen=-1; return -1; }
     pthread_detach(g_tee_thread);
     g_tee_started = 1;
     logf_u2("renderer tee listening on 127.0.0.1:%d", g_tee_port);
@@ -1953,7 +2031,7 @@ static int start_capture_server(void)
         return -1;
     }
     g_capture_port = actual;
-    if (pthread_create(&g_capture_thread, NULL, capture_accept_thread, NULL) != 0) {
+    if (pthread_create(&g_capture_thread, alt111_low_attr(), capture_accept_thread, NULL) != 0) {
         close(g_capture_listen);
         g_capture_listen = -1;
         capture_publish_status("unavailable");
@@ -2176,7 +2254,7 @@ static int start_alt_receiver(uint64_t connection_id)
         return -1;
     }
     g_alt_port = actual;
-    if (pthread_create(&g_alt_thread, NULL, alt_receiver_thread, (void *)(intptr_t)g_alt_listen) != 0) {
+    if (pthread_create(&g_alt_thread, alt111_low_attr(), alt_receiver_thread, (void *)(intptr_t)g_alt_listen) != 0) {
         close(g_alt_listen);
         g_alt_listen=-1;
         g_aes_ctr_final(&g_alt_aes);
@@ -3496,9 +3574,9 @@ static void *gen2_control_worker(void *arg)
 static int gen2_start_workers(void)
 {
     if(g2_workers_started)return 0;
-    if(pthread_create(&g2_control_thread,NULL,gen2_control_worker,NULL)!=0)return -1;
+    if(pthread_create(&g2_control_thread,alt111_low_attr(),gen2_control_worker,NULL)!=0)return -1;
     pthread_detach(g2_control_thread);
-    if(pthread_create(&g2_output_thread,NULL,gen2_output_worker,NULL)!=0)return -1;
+    if(pthread_create(&g2_output_thread,alt111_low_attr(),gen2_output_worker,NULL)!=0)return -1;
     pthread_detach(g2_output_thread);
     g2_workers_started=1;
     return 0;
@@ -4105,6 +4183,21 @@ static void altscreen111_init(void)
     g_capture_port=env_i("ALTSCREEN111_CAPTURE_PORT",19821);
     g_width=env_i("ALTSCREEN111_WIDTH",1010);
     g_height=env_i("ALTSCREEN111_HEIGHT",376);
+    /* THIS PROJECT: MIBR_PERSIST_DIR/mibr-carplay111-scale holding 50..99 declares that
+     * percentage of the resolution (even numbers); physical size unchanged. */
+    {
+        char v[16];
+        if(read_trimmed_value(MIBR_PERSIST_DIR "mibr-carplay111-scale",v,sizeof(v))==0){
+            int pct=atoi(v);
+            if(pct>=50 && pct<100){
+                int w0=g_width, h0=g_height;
+                g_width=(g_width*pct/100)&~1;
+                g_height=(g_height*pct/100)&~1;
+                g_scale_pct=pct;
+                (void)w0; (void)h0;   /* logged once SAL is confirmed, below */
+            }
+        }
+    }
     /* Keep MU-target physical geometry; Audi 290x90 is not portable evidence. */
     g_width_mm=env_i("ALTSCREEN111_WIDTH_MM",200);
     g_height_mm=env_i("ALTSCREEN111_HEIGHT_MM",
@@ -4150,6 +4243,10 @@ static void altscreen111_init(void)
 #endif
     publish_state(g_enabled ? "initializing" : "disabled");
     if(!g_enabled)return;
+    alt111_low_prio_init();   /* THIS PROJECT: before any thread of ours starts */
+    if(g_scale_pct!=100)
+        vc111_event("resolution scaled to %d%%: %dx%d (mibr-carplay111-scale)",
+                    g_scale_pct,g_width,g_height);
     g2_feed_monitor_start();   /* THIS PROJECT: also polls the trace flags; see alt111_trace.c */
     if(init_api()!=0){
         g_enabled=0;
