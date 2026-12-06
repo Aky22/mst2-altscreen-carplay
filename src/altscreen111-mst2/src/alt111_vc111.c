@@ -210,6 +210,7 @@ static void v_log(const char *fmt, ...)
  * and counted, never waited for. */
 pthread_attr_t *alt111_low_attr(void);   /* libaltscreen111_gen2.c */
 int alt111_in_sal(void);                 /* libaltscreen111_gen2.c */
+int alt111_scaled_size(unsigned *w, unsigned *h);   /* libaltscreen111_gen2.c */
 #define EV_SLOTS 64
 static char ev_ring[EV_SLOTS][512];
 static unsigned ev_head, ev_count;
@@ -434,6 +435,12 @@ static int v_setup(const char *out_url, const uint8_t *cfg, size_t cfg_n)
         int rc, n;
         if ((q = strstr(v_inurl[0] ? v_inurl : V_IN, "video.width=")) != NULL)  w = (unsigned)atoi(q + 12);
         if ((q = strstr(v_inurl[0] ? v_inurl : V_IN, "video.height=")) != NULL) h = (unsigned)atoi(q + 13);
+        {   /* THIS PROJECT: a scaled stream (mibr-carplay111-scale). The URL's 1024x384 is
+             * 1010x376 rounded up to whole 16-pixel macroblocks; told that for an 808x300
+             * stream the decoder showed garbage. Use the declared size, rounded the same. */
+            unsigned sw, sh;
+            if (alt111_scaled_size(&sw, &sh)) { w = (sw + 15u) & ~15u; h = (sh + 15u) & ~15u; }
+        }
 
         memset(m, 0, 24);
         *(uint32_t *)(m + 0x10) = 5; *(uint32_t *)(m + 0x14) = 4;

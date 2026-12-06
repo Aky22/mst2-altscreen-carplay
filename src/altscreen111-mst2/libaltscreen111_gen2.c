@@ -430,14 +430,16 @@ const char *vc111_map_gate(void);
 /* THIS PROJECT: a line to the persistent events log (survives the ignition). */
 void vc111_event(const char *fmt, ...) __attribute__((format(printf,1,2)));
 
-/* THIS PROJECT: every thread of ours runs below SAL's own threads. They used to inherit
- * SAL's priority (10, round-robin) and so competed with it for the CPU -- which runs at
- * 60-100% with CarPlay up -- while SAL also carries the main screen, audio and the
- * session's keepalives. Ours now get SAL's priority minus one (floor 1), same policy, set
- * at creation: one attribute object, computed in the constructor, which runs on SAL's
- * thread. MIBR_PERSIST_DIR/mibr-alt111-thread-prio holding 1..63 sets it outright; 0
- * there keeps the old behaviour (inherit). Mutexes on QNX inherit priority, so a thread
- * of ours holding the core lock is still lifted while SAL waits on it. */
+/* THIS PROJECT: optional lower priority for every thread of ours. OFF by default.
+ *
+ * Tried on by default (SAL's priority minus one): the first drive with it froze SAL
+ * after ~10 smooth minutes, CarPlay restarted, and the unit rebooted a minute later.
+ * QNX scheduling is strict: with the CPU at 60-100%, a thread one step below SAL's can
+ * get no CPU at all for long stretches -- and SAL does wait on ours outside a mutex
+ * (stop_alt_receiver() joins the stream-111 receiver from SAL's session setup and
+ * teardown; a join does not lift the joined thread). So it is opt-in:
+ * MIBR_PERSIST_DIR/mibr-alt111-thread-prio holding 1..63 sets that priority for ours;
+ * absent or 0, ours inherit SAL's as they always did. */
 static pthread_attr_t g_low_attr;
 static int g_low_attr_ok = -1;   /* -1 not set up, 0 inherit, 1 explicit */
 static int g_low_prio, g_low_policy;
@@ -461,7 +463,7 @@ static void alt111_low_prio_init(void)
     if (g_low_attr_ok != -1) return;
     g_low_attr_ok = 0;
     if (pthread_getschedparam(pthread_self(), &policy, &sp) == 0) cur = sp.sched_priority;
-    want = cur > 1 ? cur - 1 : 1;
+    want = 0;
     fd = open(MIBR_PERSIST_DIR "mibr-alt111-thread-prio", O_RDONLY);
     if (fd >= 0) {
         ssize_t n = read(fd, b, sizeof(b) - 1);
@@ -470,13 +472,10 @@ static void alt111_low_prio_init(void)
             int v;
             b[n] = '\0';
             v = atoi(b);
-            if (v == 0) {
-                vc111_event("thread priority: inherit (SAL's %d), set by mibr-alt111-thread-prio", cur);
-                return;
-            }
             if (v >= 1 && v <= 63) want = v;
         }
     }
+    if (!want) return;          /* default: inherit SAL's priority, as before */
     if (pthread_attr_init(&g_low_attr) != 0) return;
     g_low_prio = want;
     g_low_policy = policy;
@@ -489,6 +488,14 @@ static void alt111_low_prio_init(void)
  * library into SAL's children; they must stay single-threaded, since fork() does not work
  * in a multithreaded process on QNX 6.5. */
 int alt111_in_sal(void) { return g_low_attr_ok != -1; }
+
+/* Declared size when the resolution is scaled (mibr-carplay111-scale); 0 when not. */
+int alt111_scaled_size(unsigned *w, unsigned *h)
+{
+    if (g_scale_pct == 100 || !w || !h) return 0;
+    *w = (unsigned)g_width; *h = (unsigned)g_height;
+    return 1;
+}
 
 /* NULL (inherit) unless set up; for pthread_create, also used from alt111_vc111.c. */
 pthread_attr_t *alt111_low_attr(void)

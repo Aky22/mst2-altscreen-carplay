@@ -1301,3 +1301,20 @@ but the cable, port and phone carry stock CarPlay fine, and the failures (drops,
 adapter refusing) come with declaring and streaming the alt screen. What is left to tune
 is our stream's load: fps (20 helped), resolution (`mibr-carplay111-scale`), and our
 share of the head unit's CPU (threads now below SAL, flash writes off the video path).
+
+### Lower priority froze SAL; scaled picture garbled (7 Dec 2026)
+
+Build e27848e, 20 fps: smooth for 8-10 minutes, then SAL froze with no warning (radio
+and cockpit both stopped), CarPlay restarted, and 1-2 minutes later the whole unit
+rebooted. No logs collected. The new default in that build -- our threads one step
+below SAL's -- is the likely cause: QNX scheduling is strict, the CPU runs at 60-100%
+with CarPlay up, so a thread below SAL's can get no CPU for long stretches, and SAL waits
+on ours outside a mutex (`stop_alt_receiver()` joins the receiver from SAL's session
+setup/teardown; a join does not lift the joined thread). The lower priority is now
+opt-in again (`mibr-alt111-thread-prio`, absent = inherit as before). The async
+events.log writer stays.
+
+With `mibr-carplay111-scale` = 80 (808x300) the cockpit picture was garbled. The decoder
+descriptor still said 1024x384 -- which is 1010x376 rounded up to whole 16-pixel
+macroblocks, the only reason the full-size stream decoded. A scaled stream now gets its
+own size rounded the same way (816x304 for 80%).
