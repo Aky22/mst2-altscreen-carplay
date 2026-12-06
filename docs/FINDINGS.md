@@ -1291,3 +1291,13 @@ Three changes, from a review of upstream's approach:
   files stay in native pixels and are scaled). 80 gives 808x300, a third fewer pixels for
   the phone to encode and push. Untested: whether the head unit scales the smaller picture
   up to the full cockpit window, or shows it smaller.
+
+### Baseline: with `alt-off`, no drops and the wireless adapter works (7 Dec 2026)
+
+A full drive with the alt screen not declared (`alt-off`, build 2187f0f): no drops, no
+freezes, and the wireless CarPlay adapter connected and ran. No logs were collected, so
+whether the NCM `NTH16 mismatch` errors occur at all without stream 111 is still open --
+but the cable, port and phone carry stock CarPlay fine, and the failures (drops, and the
+adapter refusing) come with declaring and streaming the alt screen. What is left to tune
+is our stream's load: fps (20 helped), resolution (`mibr-carplay111-scale`), and our
+share of the head unit's CPU (threads now below SAL, flash writes off the video path).
