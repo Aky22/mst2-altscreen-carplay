@@ -10,8 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -264,6 +268,11 @@ static int g_alt_port = 6031;
 static int g_tee_port = 19820;
 static int g_width = 1010;
 static int g_height = 376;
+/* THIS PROJECT: declared resolution as a percentage of the native 1010x376 (100 = off).
+ * Fewer pixels, less for the phone to encode and push over the USB link, which drops
+ * under load. The cockpit window stays the same size; safe-area files keep native
+ * coordinates and are scaled with it. */
+static int g_scale_pct = 100;
 static int g_width_mm = 200;
 static int g_height_mm = 74;
 static int g_fps = 30;
@@ -339,6 +348,9 @@ static const char *g2_reacquire_marker = "/tmp/mibr-alt111-gen2-reacquire";
 static const char *g2_diag_stop_marker = "/tmp/mibr-alt111-stop-only";
 static const char *g2_diag_show_marker = "/tmp/mibr-alt111-show-only";
 static const char *g2_diag_keyframe_marker = "/tmp/mibr-alt111-keyframe-only";
+/* THIS PROJECT: one step of map zoom on the cockpit per marker (docs/CLUSTER-ZOOM.md). */
+static const char *g2_zoom_in_marker = "/tmp/mibr-alt111-zoom-in";
+static const char *g2_zoom_out_marker = "/tmp/mibr-alt111-zoom-out";
 static const char *g2_resync_enable_marker = "/tmp/mibr-alt111-resync.enabled";
 static const char *g2_resync_arm_marker = "/tmp/mibr-alt111-resync-arm";
 static const char *g2_d2_enable_marker = "/tmp/mibr-alt111-keyframe-policy.enabled";
@@ -412,7 +424,305 @@ int  vc111_wants_data(void);
 /* clean the window off the cockpit once frames stop arriving (phone disconnected) */
 void vc111_idle_tick(void);
 void vc111_session_gone(void);
+/* THIS PROJECT: NULL when the cockpit shows our CarPlay picture, else why not. Gates the
+ * map-zoom markers below. */
+const char *vc111_map_gate(void);
+/* THIS PROJECT: a line to the persistent events log (survives the ignition). */
+void vc111_event(const char *fmt, ...) __attribute__((format(printf,1,2)));
+
+/* THIS PROJECT: every thread of ours runs below SAL's own threads. They used to inherit
+ * SAL's priority (10, round-robin) and so competed with it for the CPU -- which runs at
+ * 60-100% with CarPlay up -- while SAL also carries the main screen, audio and the
+ * session's keepalives. Ours now get SAL's priority minus one (floor 1), same policy, set
+ * at creation: one attribute object, computed in the constructor, which runs on SAL's
+ * thread. MIBR_PERSIST_DIR/mibr-alt111-thread-prio holding 1..63 sets it outright; 0
+ * there keeps the old behaviour (inherit). Mutexes on QNX inherit priority, so a thread
+ * of ours holding the core lock is still lifted while SAL waits on it. */
+static pthread_attr_t g_low_attr;
+static int g_low_attr_ok = -1;   /* -1 not set up, 0 inherit, 1 explicit */
+static int g_low_prio, g_low_policy;
+
+static void alt111_attr_lower(pthread_attr_t *a)
+{
+    struct sched_param sp;
+    if (g_low_attr_ok != 1 || !a) return;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = g_low_prio;
+    (void)pthread_attr_setinheritsched(a, PTHREAD_EXPLICIT_SCHED);
+    (void)pthread_attr_setschedpolicy(a, g_low_policy);
+    (void)pthread_attr_setschedparam(a, &sp);
+}
+
+static void alt111_low_prio_init(void)
+{
+    struct sched_param sp;
+    int policy = SCHED_RR, cur = 10, want, fd;
+    char b[16];
+    if (g_low_attr_ok != -1) return;
+    g_low_attr_ok = 0;
+    if (pthread_getschedparam(pthread_self(), &policy, &sp) == 0) cur = sp.sched_priority;
+    want = cur > 1 ? cur - 1 : 1;
+    fd = open(MIBR_PERSIST_DIR "mibr-alt111-thread-prio", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, b, sizeof(b) - 1);
+        close(fd);
+        if (n > 0) {
+            int v;
+            b[n] = '\0';
+            v = atoi(b);
+            if (v == 0) {
+                vc111_event("thread priority: inherit (SAL's %d), set by mibr-alt111-thread-prio", cur);
+                return;
+            }
+            if (v >= 1 && v <= 63) want = v;
+        }
+    }
+    if (pthread_attr_init(&g_low_attr) != 0) return;
+    g_low_prio = want;
+    g_low_policy = policy;
+    g_low_attr_ok = 1;
+    alt111_attr_lower(&g_low_attr);
+    vc111_event("thread priority: ours %d, SAL's thread %d (policy %d)", want, cur, policy);
+}
+
+/* 1 once the constructor has found the CarPlay host (SAL). LD_PRELOAD also loads this
+ * library into SAL's children; they must stay single-threaded, since fork() does not work
+ * in a multithreaded process on QNX 6.5. */
+int alt111_in_sal(void) { return g_low_attr_ok != -1; }
+
+/* NULL (inherit) unless set up; for pthread_create, also used from alt111_vc111.c. */
+pthread_attr_t *alt111_low_attr(void)
+{
+    return g_low_attr_ok == 1 ? &g_low_attr : NULL;
+}
 static int start_capture_server(void);
+static uint64_t monotonic_ms(void);
+
+/* THIS PROJECT: SAL freezes and restarts on a unit that runs stock CarPlay fine. One
+ * suspect: g2_core_lock is held across vc111_feed's IPC to mm-renderer, and SAL's own
+ * threads wait on that lock. Measure both sides and put the result in the events log.
+ * Reported: any hold or wait of G2_SLOW_MS or more (at most one line per 5 s per site,
+ * carrying the count and worst case since the last line), plus a summary a minute. */
+#define G2_SLOW_MS 250u
+struct g2_lockstat {
+    const char *what;
+    uint64_t worst, worst_min, last_line, last_min;
+    unsigned slow, slow_min, n_min;
+};
+static struct g2_lockstat g2_ls_feed = { .what = "vc111_feed (decoder push, outside the core lock) took" };
+static struct g2_lockstat g2_ls_ctrl = { .what = "SAL SessionControl waited for core lock" };
+
+/* If vc111_feed never returns, the timing above never reports. A monitor thread that
+ * takes no lock watches the start time and says so while it is still stuck -- the line
+ * that matters most if SAL is then killed. Started on the first feed. Written by the
+ * output worker, read here: a torn read on 32-bit ARM can only misreport one line. */
+static volatile uint64_t g2_feed_since_ms;
+void alt111_trace_poll(void);
+
+/* THIS PROJECT: where the stream-111 receiver is. The drops still come after the phone's
+ * alt stream stops for ~5 s, with the decoder off the path and the lock free. The monitor
+ * says, during such a stall, whether the receiver is waiting in recv() -- the phone sent
+ * nothing -- or busy elsewhere while bytes pile up in the socket. Also the worst log and
+ * status-file write per minute.
+ *
+ * Socket census: during that drop the phone's 2-second /feedback keepalives stop too (the
+ * updateFeedback calls), so its whole control channel goes quiet, not just stream 111.
+ * Either the phone stopped sending, or SAL stopped reading. Twice per stall -- at 1 s and
+ * 4 s -- every connected TCP socket in SAL is listed with its unread (rx) and unsent (tx)
+ * bytes: data waiting on the control socket means SAL is not reading it; unsent data
+ * piling up means the phone is not reading; all zero means the phone went silent. */
+enum { RX_IDLE = 0, RX_READ, RX_DECRYPT, RX_SUBMIT, RX_OTHER };
+static const char *const g_rx_names[] = {
+    "idle", "waiting in recv", "decrypting", "in submit (core lock)", "busy outside recv"
+};
+static volatile int g_rx_phase;
+static volatile uint64_t g_rx_since;
+static volatile uint64_t g_io_log_worst, g_io_status_worst;
+static void rx_phase(int phase) { g_rx_since = monotonic_ms(); g_rx_phase = phase; }
+
+static uint16_t sa_port(const struct sockaddr_storage *a)
+{
+    if (a->ss_family == AF_INET) return ntohs(((const struct sockaddr_in *)a)->sin_port);
+#ifdef AF_INET6
+    if (a->ss_family == AF_INET6) return ntohs(((const struct sockaddr_in6 *)a)->sin6_port);
+#endif
+    return 0;
+}
+
+/* THIS PROJECT: the census showed bytes sent to the phone left unacknowledged for
+ * seconds (tx stuck at ~220 on port 5001) while nothing arrived on any stream. A hung app
+ * on the phone still has its TCP acknowledged by the phone's kernel, so the IP link
+ * itself -- USB to the phone -- stopped carrying packets. Which side? Each census also
+ * logs every interface's packet, error and drop counters (read in-process: a shell
+ * spawned from SAL for this was followed twice by a unit restart, and this unit has no
+ * nicinfo or netstat anyway). Two censuses per stall give the delta: packets still
+ * arriving with no ACK reaching TCP, input drops/errors climbing (our side is
+ * overloaded), or nothing arriving at all (the phone or the cable stopped). */
+static void g2_iface_stats(unsigned long long at_ms)
+{
+    struct ifaddrs *ifs = NULL, *i;
+    char line[900];
+    size_t off = 0;
+    /* Looked up at run time, not imported: if this unit's libsocket lacked them, a hard
+     * import would stop the whole library loading into SAL. */
+    int (*get)(struct ifaddrs **) = (int (*)(struct ifaddrs **))dlsym(RTLD_DEFAULT, "getifaddrs");
+    void (*put)(struct ifaddrs *) = (void (*)(struct ifaddrs *))dlsym(RTLD_DEFAULT, "freeifaddrs");
+    line[0] = 0;
+    if (!get || !put) { vc111_event("IFSTATS: getifaddrs not available"); return; }
+    if (get(&ifs) != 0) { vc111_event("IFSTATS: getifaddrs failed: %s", strerror(errno)); return; }
+    for (i = ifs; i && off + 120 < sizeof(line); i = i->ifa_next) {
+        const struct if_data *d;
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_LINK || !i->ifa_data) continue;
+        if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        d = (const struct if_data *)i->ifa_data;
+        off += (size_t)snprintf(line + off, sizeof(line) - off,
+            " [%s in=%lu ierr=%lu idrop=%lu out=%lu oerr=%lu]", i->ifa_name,
+            (unsigned long)d->ifi_ipackets, (unsigned long)d->ifi_ierrors,
+            (unsigned long)d->ifi_iqdrops, (unsigned long)d->ifi_opackets,
+            (unsigned long)d->ifi_oerrors);
+    }
+    put(ifs);
+    vc111_event("IFSTATS %llu ms into the stream-111 stall (packets, errors, drops per up interface):%s",
+                at_ms, line);
+}
+
+/* Runs in its own detached thread: getsockopt on an fd that is not a socket goes to
+ * whichever resource manager owns it, and one that is hung would hang the caller. */
+static volatile int g_census_busy;
+static void *g2_socket_census(void *arg)
+{
+    unsigned long long at = (unsigned long long)(uintptr_t)arg;
+    char line[1200];
+    size_t off = 0;
+    int fd, n = 0;
+    line[0] = 0;
+    for (fd = 0; fd < 512 && off + 64 < sizeof(line); ++fd) {
+        struct sockaddr_storage la, pa;
+        socklen_t ll = sizeof(la), pl = sizeof(pa), tl;
+        int type = 0, rx = -1, tx = -1;
+        tl = sizeof(type);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM) continue;
+        if (getpeername(fd, (struct sockaddr *)&pa, &pl) != 0) continue;   /* listeners */
+        if (getsockname(fd, (struct sockaddr *)&la, &ll) != 0) continue;
+        if (ioctl(fd, FIONREAD, &rx) != 0) rx = -1;
+#ifdef FIONWRITE
+        if (ioctl(fd, FIONWRITE, &tx) != 0) tx = -1;
+#endif
+        off += (size_t)snprintf(line + off, sizeof(line) - off, " [fd%d %u>%u%s rx=%d tx=%d]",
+                                fd, sa_port(&la), sa_port(&pa),
+                                fd == g_alt_client ? "(111)" : "", rx, tx);
+        ++n;
+    }
+    vc111_event("SOCKETS %llu ms into the stream-111 stall, %d connected TCP (local>peer port, "
+                "rx unread, tx unsent%s):%s", at, n,
+#ifdef FIONWRITE
+                "",
+#else
+                "; tx not available here",
+#endif
+                line);
+    g2_iface_stats(at);
+    g_census_busy = 0;
+    return NULL;
+}
+
+static void census_start(uint64_t at_ms)
+{
+    pthread_t t;
+    pthread_attr_t at;
+    if (g_census_busy) return;
+    g_census_busy = 1;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    alt111_attr_lower(&at);
+    if (pthread_create(&t, &at, g2_socket_census, (void *)(uintptr_t)at_ms) != 0) g_census_busy = 0;
+    pthread_attr_destroy(&at);
+}
+
+static void g2_monitor_rx_io(uint64_t now)
+{
+    static uint64_t rx_episode, rx_last_wait_line, io_last, census_late_episode;
+    int ph = g_rx_phase;
+    uint64_t rs = g_rx_since;
+    if (ph != RX_IDLE && rs && now > rs && rs != rx_episode) {
+        uint64_t d = now - rs;
+        int busy = (ph != RX_READ);
+        if ((busy && d >= 500u) ||
+            (!busy && d >= 1000u && now - rx_last_wait_line >= 10000u)) {
+            int fd = g_alt_client, pending = -1;
+            if (fd < 0 || ioctl(fd, FIONREAD, &pending) != 0) pending = -1;
+            vc111_event("RX %s for %llu ms, %d bytes unread in the socket (pid %d)",
+                        g_rx_names[ph], (unsigned long long)d, pending, (int)getpid());
+            rx_episode = rs;
+            if (!busy) rx_last_wait_line = now;
+            if (!busy) census_start(d);
+        }
+    }
+    /* Second census, later in the same wait: are the queues growing or still empty? */
+    if (ph == RX_READ && rs && rs == rx_episode && rs != census_late_episode &&
+        now > rs && now - rs >= 4000u) {
+        census_late_episode = rs;
+        census_start(now - rs);
+    }
+    if (!io_last) io_last = now;
+    if (now - io_last >= 60000u) {
+        vc111_event("io pid %d: worst log write %llu ms, worst status-file write %llu ms",
+                    (int)getpid(), (unsigned long long)g_io_log_worst,
+                    (unsigned long long)g_io_status_worst);
+        g_io_log_worst = 0; g_io_status_worst = 0; io_last = now;
+    }
+}   /* alt111_trace.c: the flag-file checks, off the hot path */
+static void *g2_feed_monitor(void *arg)
+{
+    uint64_t episode = 0;
+    (void)arg;
+    for (;;) {
+        uint64_t since = g2_feed_since_ms, now;
+        sleep(1);
+        alt111_trace_poll();
+        now = monotonic_ms();
+        g2_monitor_rx_io(now);
+        if (since && since == g2_feed_since_ms && now - since >= 1000u && since != episode) {
+            vc111_event("STUCK vc111_feed in progress for %llu ms: the decoder is not taking frames (pid %d)",
+                        (unsigned long long)(now - since), (int)getpid());
+            episode = since;                    /* once per stuck feed */
+        }
+    }
+    return NULL;
+}
+static void g2_feed_monitor_start(void)
+{
+    static int started;
+    pthread_t t;
+    if (started) return;
+    started = 1;                                /* output worker only: no race */
+    if (pthread_create(&t, alt111_low_attr(), g2_feed_monitor, NULL) == 0) pthread_detach(t);
+    else vc111_event("feed monitor thread could not start");
+}
+
+static void g2_lockstat_note(struct g2_lockstat *s, uint64_t ms)
+{
+    uint64_t now = monotonic_ms();
+    ++s->n_min;
+    if (ms > s->worst_min) s->worst_min = ms;
+    if (ms >= G2_SLOW_MS) {
+        ++s->slow; ++s->slow_min;
+        if (ms > s->worst) s->worst = ms;
+        if (now - s->last_line >= 5000u) {
+            vc111_event("SLOW %s %llu ms (pid %d; %u slow, worst %llu ms since last line)",
+                        s->what, (unsigned long long)ms, (int)getpid(), s->slow,
+                        (unsigned long long)s->worst);
+            s->last_line = now; s->slow = 0; s->worst = 0;
+        }
+    }
+    if (!s->last_min) s->last_min = now;
+    if (now - s->last_min >= 60000u) {
+        vc111_event("lockstat pid %d: %s -- %u calls, %u slow, worst %llu ms",
+                    (int)getpid(), s->what, s->n_min, s->slow_min,
+                    (unsigned long long)s->worst_min);
+        s->last_min = now; s->n_min = 0; s->slow_min = 0; s->worst_min = 0;
+    }
+}
 
 static void logf_u2(const char *fmt, ...)
 {
@@ -430,8 +740,21 @@ static void logf_u2(const char *fmt, ...)
     if (n < 0) return;
     if ((size_t)n >= sizeof(buf) - 2) n = (int)sizeof(buf) - 2;
     buf[n++] = '\n';
-    fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd >= 0) { (void)write(fd, buf, (size_t)n); close(fd); }
+    { static unsigned writes;
+      uint64_t t0 = monotonic_ms(), d;   /* THIS PROJECT: write-stall evidence */
+      fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+      if (fd >= 0) {
+          (void)write(fd, buf, (size_t)n);
+          /* /tmp is RAM (a union over /dev/shmem): the log must not grow without bound. */
+          if ((++writes & 0x1ffu) == 0u) {
+              struct stat st;
+              if (fstat(fd, &st) == 0 && st.st_size > (off_t)(16L * 1024L * 1024L))
+                  (void)ftruncate(fd, 0);
+          }
+          close(fd);
+      }
+      d = monotonic_ms() - t0;
+      if (d > g_io_log_worst) g_io_log_worst = d; }
 }
 
 static uint64_t monotonic_ms(void)
@@ -642,6 +965,12 @@ static int load_safearea_from(const char *path, int *x, int *y, int *w, int *h)
     if(sscanf(b,"x=%d\ny=%d\nw=%d\nh=%d",&tx,&ty,&tw,&th)!=4){
         logf_u2("GEN2 SafeArea config invalid path=%s; using full canvas", path);
         return -1;
+    }
+    if(g_scale_pct!=100){       /* THIS PROJECT: files are in native 1010x376 pixels */
+        tx=tx*g_scale_pct/100; ty=ty*g_scale_pct/100;
+        tw=tw*g_scale_pct/100; th=th*g_scale_pct/100;
+        if(tx+tw>g_width)  tw=g_width-tx;
+        if(ty+th>g_height) th=g_height-ty;
     }
 
     if(tx<0||ty<0||tw<1||th<1||tx>=g_width||ty>=g_height||
@@ -999,6 +1328,36 @@ static CFMutableDictionaryRef clone_without_111(CFDictionaryRef request)
  * choose stream 111. The reference replaces enabledFeatures with
  * ["altScreen","viewAreas"] rather than waiting for a 111 request.
  */
+/* THIS PROJECT: zoom experiment. changeMapZoomLevel is answered with status 0 and the
+ * map does not move, with Apple Maps and Waze alike. The alt screen is declared with
+ * features=0 (no controls); the stock display declares 10. In Apple's AirPlay display
+ * features, 2 is knobs (4 low- and 8 high-fidelity touch, 16 touchpad) -- a screen
+ * without knobs may well have its zoom ignored. Opt-in: a number 0..31 in this file
+ * replaces the declared value. Read once per SAL start; remove the file and cycle the
+ * ignition to undo. The declaration is what the phone is most sensitive to, so try it
+ * parked. */
+static const char *g_alt_features_path = MIBR_PERSIST_DIR "mibr-carplay111-alt-features";
+static unsigned alt_declared_features(unsigned dflt)
+{
+    char b[16];
+    int fd, v;
+    ssize_t n;
+    fd=open(g_alt_features_path,O_RDONLY);
+    if(fd<0)return dflt;
+    n=read(fd,b,sizeof(b)-1);
+    close(fd);
+    if(n<=0)return dflt;
+    b[n]='\0';
+    v=atoi(b);
+    if(v<0||v>31){
+        logf_u2("GEN2 alt features override ignored: '%s' is not 0..31",b);
+        return dflt;
+    }
+    vc111_event("alt screen declared with features=%d (from %s; default %u)",
+                v,g_alt_features_path,dflt);
+    return (unsigned)v;
+}
+
 static int current_advertised_fps(void)
 {
     char b[16];
@@ -1246,6 +1605,11 @@ static int gen2_video_submit_au(const uint8_t *p, size_t n, int *accepted, int *
     pthread_mutex_unlock(&g2_core_lock);
     if (rc == ALT111_RESTART_CONSUMER || rc < 0) {
         logf_u2("gen2 video AU rc=%d body=%zu -> consumer reset", rc, n);
+        /* THIS PROJECT: frames are lost here (queue overflow), and the verbose log does
+         * not survive the ignition reboot; a broken picture after a turn could not be
+         * traced. One persistent line per reset. */
+        vc111_event("gen2 frame queue reset (rc=%d, AU of %zu bytes): frames lost until the "
+                    "consumer re-attaches", rc, n);
         gen2_close_consumer();
     }
     return rc;
@@ -1428,16 +1792,40 @@ static void *gen2_output_worker(void *arg)
          */
         capture_mirror_send(copy, (size_t)sent, &ticket);
 
-        /* same passive branch: native Type-111 to the cockpit */
-        vc111_feed(copy, (size_t)sent, g2_video.nal_length_size,
-                   g2_video.config_valid ? g2_video.config : NULL,
-                   g2_video.config_valid ? g2_video.config_length : 0,
-                   ticket.idr);
+        /* THIS PROJECT: the cockpit push no longer runs under g2_core_lock.
+         *
+         * It used to, and the receiver thread takes this lock for every frame it reads
+         * from the phone (gen2_video_submit_au). One slow push to the decoder -- bigger
+         * frames while driving, Waze more than Apple Maps -- held the receiver off the
+         * socket, the phone's Type-111 stream stalled, the cockpit froze while the radio
+         * map ran on, and some seconds later the phone dropped the whole session
+         * (reason -6753). docs/FINDINGS.md.
+         *
+         * `copy` belongs to this thread alone; what vc111_feed needs from the core is
+         * snapshotted here, under the lock, and the push happens after the unlock. A slow
+         * decoder can now only freeze the cockpit, never the phone's stream. */
+        { static uint8_t cfg_snap[ALT111_CODEC_CAP];
+          size_t cfg_len = 0;
+          unsigned nal_len = g2_video.nal_length_size;
+          unsigned idr = ticket.idr;
+          size_t feed_len = (size_t)sent;
+          if (g2_video.config_valid && g2_video.config_length <= sizeof(cfg_snap)) {
+              memcpy(cfg_snap, g2_video.config, g2_video.config_length);
+              cfg_len = g2_video.config_length;
+          }
 
         arc = alt111_video_advance(&g2_video, &ticket, (size_t)sent);
         delivered_after = g2_video.delivered_aus;
         primed_after = g2_video.consumer_primed;
         pthread_mutex_unlock(&g2_core_lock);
+
+        /* same passive branch: native Type-111 to the cockpit, outside the lock */
+          { uint64_t t0 = monotonic_ms();
+            g2_feed_monitor_start();
+            g2_feed_since_ms = t0;
+            vc111_feed(copy, feed_len, nal_len, cfg_len ? cfg_snap : NULL, cfg_len, idr);
+            g2_feed_since_ms = 0;
+            g2_lockstat_note(&g2_ls_feed, monotonic_ms() - t0); } }
 
         if (arc == ALT111_OK && delivered_after > delivered_before) {
             /*
@@ -1560,7 +1948,7 @@ static int start_tee_server(void)
     g_tee_listen = bind_listener_ipv4(g_tee_port, &actual, 1, 0);
     if (g_tee_listen < 0) { logf_u2("cannot bind renderer tee port %d: %s", g_tee_port, strerror(errno)); return -1; }
     g_tee_port = actual;
-    if (pthread_create(&g_tee_thread, NULL, tee_accept_thread, NULL) != 0) { close(g_tee_listen); g_tee_listen=-1; return -1; }
+    if (pthread_create(&g_tee_thread, alt111_low_attr(), tee_accept_thread, NULL) != 0) { close(g_tee_listen); g_tee_listen=-1; return -1; }
     pthread_detach(g_tee_thread);
     g_tee_started = 1;
     logf_u2("renderer tee listening on 127.0.0.1:%d", g_tee_port);
@@ -1643,7 +2031,7 @@ static int start_capture_server(void)
         return -1;
     }
     g_capture_port = actual;
-    if (pthread_create(&g_capture_thread, NULL, capture_accept_thread, NULL) != 0) {
+    if (pthread_create(&g_capture_thread, alt111_low_attr(), capture_accept_thread, NULL) != 0) {
         close(g_capture_listen);
         g_capture_listen = -1;
         capture_publish_status("unavailable");
@@ -1711,7 +2099,9 @@ static void *alt_receiver_thread(void *arg)
     for (;;) {
         AirPlayScreenHeaderCompat h;
         uint8_t *body = NULL;
-        int rr = read_exact(c, &h, sizeof(h));
+        int rr;
+        rx_phase(RX_READ);                 /* THIS PROJECT: see g2_monitor_rx_io */
+        rr = read_exact(c, &h, sizeof(h));
         if (rr <= 0) break;
         if (h.bodySize > MAX_SCREEN_BODY) { logf_u2("reject bodySize=%u", h.bodySize); break; }
         if (h.bodySize) {
@@ -1720,6 +2110,7 @@ static void *alt_receiver_thread(void *arg)
             rr = read_exact(c, body, h.bodySize);
             if (rr <= 0) { free(body); break; }
         }
+        rx_phase(RX_OTHER);
         switch (h.opcode) {
             case K_SCREEN_VIDEO_CONFIG:
                 if (body && h.bodySize) {
@@ -1749,6 +2140,7 @@ static void *alt_receiver_thread(void *arg)
                 break;
             case K_SCREEN_VIDEO_FRAME:
                 if (body && h.bodySize) {
+                    rx_phase(RX_DECRYPT);
                     if (!g_alt_aes_valid || g_aes_ctr_update(&g_alt_aes, body, h.bodySize, body) != K_NO_ERR) {
                         logf_u2("AES-CTR decrypt failed"); free(body); goto done;
                     }
@@ -1758,7 +2150,10 @@ static void *alt_receiver_thread(void *arg)
                     }
                     {
                         int accepted = 0, consumer_attached = 0;
-                        int vrc = gen2_video_submit_au(body, h.bodySize, &accepted, &consumer_attached);
+                        int vrc;
+                        rx_phase(RX_SUBMIT);
+                        vrc = gen2_video_submit_au(body, h.bodySize, &accepted, &consumer_attached);
+                        rx_phase(RX_OTHER);
                         if (accepted) {
                             if (!g_streaming) {
                                 g_streaming = 1;
@@ -1798,6 +2193,7 @@ static void *alt_receiver_thread(void *arg)
         free(body);
     }
 done:
+    rx_phase(RX_IDLE);
     logf_u2("AltScreen stream 111 disconnected");
     clear_video_observer();
     publish_state("disconnected");
@@ -1858,7 +2254,7 @@ static int start_alt_receiver(uint64_t connection_id)
         return -1;
     }
     g_alt_port = actual;
-    if (pthread_create(&g_alt_thread, NULL, alt_receiver_thread, (void *)(intptr_t)g_alt_listen) != 0) {
+    if (pthread_create(&g_alt_thread, alt111_low_attr(), alt_receiver_thread, (void *)(intptr_t)g_alt_listen) != 0) {
         close(g_alt_listen);
         g_alt_listen=-1;
         g_aes_ctr_final(&g_alt_aes);
@@ -2378,6 +2774,7 @@ CFDictionaryRef AirPlayCopyServerInfo(AirPlayReceiverSessionRef session, CFArray
     CFArrayRef old=NULL;
     CFMutableArrayRef displays=NULL;
     int advertised_fps=current_advertised_fps();
+    unsigned alt_features=g2_profile.features;
 
     if(!g_real_serverinfo)g_real_serverinfo=(fn_serverinfo_t)sym_next("AirPlayCopyServerInfo");
     if(!g_real_serverinfo){
@@ -2448,7 +2845,8 @@ CFDictionaryRef AirPlayCopyServerInfo(AirPlayReceiverSessionRef session, CFArray
          */
         set_i64(alt,"type",(int64_t)g2_profile.type);
         set_i64(alt,"maxFPS",(int64_t)advertised_fps);
-        set_i64(alt,"features",(int64_t)g2_profile.features);
+        alt_features=alt_declared_features(g2_profile.features);
+        set_i64(alt,"features",(int64_t)alt_features);
         set_i64(alt,"widthPixels",(int64_t)g2_profile.width);
         set_i64(alt,"heightPixels",(int64_t)g2_profile.height);
         set_i64(alt,"widthPhysical",(int64_t)g2_profile.width_mm);
@@ -2462,7 +2860,7 @@ CFDictionaryRef AirPlayCopyServerInfo(AirPlayReceiverSessionRef session, CFArray
         p_CFDictionarySetValue(info,kdisplays,displays);
         logf_u2("GEN2 /info ready: root=altScreen%s type=%u maxFPS=%u features=%u input=none geometry=%ux%u physical=%ux%u uuid=%s url=%s",
                 g_viewareas?"+viewAreas":"",
-                g2_profile.type,(unsigned)advertised_fps,g2_profile.features,
+                g2_profile.type,(unsigned)advertised_fps,alt_features,
                 g2_profile.width,g2_profile.height,g2_profile.width_mm,g2_profile.height_mm,
                 g_alt_uuid,active_url);
     }else{
@@ -2492,6 +2890,23 @@ static CFMutableDictionaryRef command_force_keyframe(void)
     CFMutableDictionaryRef req=dict_new(), params=dict_new();
     if(!req||!params){if(req)p_CFRelease(req);if(params)p_CFRelease(params);return NULL;}
     set_str(req,"type","forceKeyFrame"); set_str(params,"uuid",g_alt_uuid);
+    { CFStringRef k=s_cf("params"); p_CFDictionarySetValue(req,k,params); p_CFRelease(k); }
+    p_CFRelease(params); return req;
+}
+
+/* THIS PROJECT: one zoom step of the map on the alt screen. zoomDirection is a number
+ * (0 = in, 1 = out), not a string -- set_i64, as updateViewArea's viewAreaIndex.
+ * No ACK and no UI state change, so it goes through the diag dispatcher rather than the
+ * serialized controller. See docs/CLUSTER-ZOOM.md. */
+#define G2_ZOOM_IN  0
+#define G2_ZOOM_OUT 1
+static CFMutableDictionaryRef command_map_zoom(int direction)
+{
+    CFMutableDictionaryRef req=dict_new(), params=dict_new();
+    if(!req||!params){if(req)p_CFRelease(req);if(params)p_CFRelease(params);return NULL;}
+    set_str(req,"type","changeMapZoomLevel");
+    set_str(params,"uuid",g_alt_uuid);
+    set_i64(params,"zoomDirection",(int64_t)direction);
     { CFStringRef k=s_cf("params"); p_CFDictionarySetValue(req,k,params); p_CFRelease(k); }
     p_CFRelease(params); return req;
 }
@@ -2628,6 +3043,13 @@ static void gen2_publish_status(void)
     char nav_url[384];
     uint64_t d2_pending_due_ms, d2_last_request_ms, d2_last_au_ms;
     uint64_t d2_event_triggers, d2_watchdog_triggers, d2_coalesced;
+    /* THIS PROJECT: at most once a second. It was rewritten every 8 frames from the output
+     * worker -- ~3 KB four times a second, onto the system flash on units whose /tmp is
+     * on disk, where a stalled write can hold the worker long enough to overflow the
+     * 16-frame queue. It is a status file for people and tools; once a second is plenty. */
+    { static uint64_t last; uint64_t now = monotonic_ms();
+      if (last && now - last < 1000u) return;
+      last = now; }
     pthread_mutex_lock(&g2_core_lock);
     cs = g2_control;
     vs = g2_video;
@@ -2693,8 +3115,11 @@ static void gen2_publish_status(void)
     if(n<=0)return;
     if((size_t)n>=sizeof(b))n=(int)sizeof(b)-1;
     pthread_mutex_lock(&g2_status_lock);
-    fd=open(g2_status_path,O_WRONLY|O_CREAT|O_TRUNC,0644);
-    if(fd>=0){(void)write(fd,b,(size_t)n);close(fd);}
+    { uint64_t t0 = monotonic_ms(), d;   /* THIS PROJECT: write-stall evidence */
+      fd=open(g2_status_path,O_WRONLY|O_CREAT|O_TRUNC,0644);
+      if(fd>=0){(void)write(fd,b,(size_t)n);close(fd);}
+      d = monotonic_ms() - t0;
+      if (d > g_io_status_worst) g_io_status_worst = d; }
     pthread_mutex_unlock(&g2_status_lock);
 }
 
@@ -2806,9 +3231,12 @@ struct gen2_diag_context {
 static void gen2_diag_completion(OSStatus status, CFDictionaryRef response, void *opaque)
 {
     struct gen2_diag_context *ctx=(struct gen2_diag_context *)opaque;
-    (void)response;
-    logf_u2("gen2 DIAG completion command=%s status=%d",
-            (ctx&&ctx->label)?ctx->label:"<unknown>",(int)status);
+    const char *label=(ctx&&ctx->label)?ctx->label:"<unknown>";
+    logf_u2("gen2 DIAG completion command=%s status=%d response=%s",
+            label,(int)status,response?"present":"none");
+    /* THIS PROJECT: the phone answers changeMapZoomLevel with status 0 and the map does
+     * not move; whatever it put in the reply is the only further clue. */
+    if(response) flight_dump_value(label,"diag.response",(CFTypeRef)response,0);
     if(ctx)free(ctx);
 }
 
@@ -3006,15 +3434,47 @@ static void gen2_resync_poll(void)
                 (unsigned long long)epoch,(unsigned long long)completions,
                 (unsigned long long)idr_at_arm,(unsigned long long)source_idrs);
     }else if(action==ALT111_RESYNC_CANCELLED || (changed && cancels)){
-        logf_u2("GEN2 RESYNC CANCEL epoch=%llu cancels=%llu",
-                (unsigned long long)epoch,(unsigned long long)cancels);
+        /* THIS PROJECT: once per new cancel. `changed && cancels` stays true for good
+         * after the first one, which logged this ~25 times a second. */
+        static uint64_t logged_cancels, logged_epoch;
+        if(cancels!=logged_cancels || epoch!=logged_epoch){
+            logf_u2("GEN2 RESYNC CANCEL epoch=%llu cancels=%llu",
+                    (unsigned long long)epoch,(unsigned long long)cancels);
+            logged_cancels=cancels; logged_epoch=epoch;
+        }
     }
 
     if(changed) gen2_publish_status();
 }
 
+/* THIS PROJECT: a zoom marker = one zoom step. Touches made between two polls coalesce
+ * into one step. Only sent while the cockpit shows our picture; a held-back step is
+ * logged, once per reason, so it never reads as the phone refusing the command. */
+static void gen2_process_zoom_marker(const char *path, int direction)
+{
+    static const char *last_block;
+    const char *label = direction==G2_ZOOM_IN ? "zoom-in" : "zoom-out";
+    const char *block;
+
+    if(access(path,F_OK)!=0) return;
+    unlink(path);
+    block = vc111_map_gate();
+    if(block){
+        if(block!=last_block)
+            logf_u2("gen2 DIAG marker %s held back: %s (logged once until the reason changes)",
+                    label,block);
+        last_block = block;
+        return;
+    }
+    last_block = NULL;
+    logf_u2("gen2 DIAG marker %s zoomDirection=%d",label,direction);
+    gen2_dispatch_diag_command("changeMapZoomLevel",command_map_zoom(direction));
+}
+
 static void gen2_process_diag_markers(void)
 {
+    gen2_process_zoom_marker(g2_zoom_in_marker,G2_ZOOM_IN);
+    gen2_process_zoom_marker(g2_zoom_out_marker,G2_ZOOM_OUT);
     if(access(g2_diag_keyframe_marker,F_OK)==0){
         unlink(g2_diag_keyframe_marker);
         logf_u2("gen2 DIAG marker keyframe-only");
@@ -3114,9 +3574,9 @@ static void *gen2_control_worker(void *arg)
 static int gen2_start_workers(void)
 {
     if(g2_workers_started)return 0;
-    if(pthread_create(&g2_control_thread,NULL,gen2_control_worker,NULL)!=0)return -1;
+    if(pthread_create(&g2_control_thread,alt111_low_attr(),gen2_control_worker,NULL)!=0)return -1;
     pthread_detach(g2_control_thread);
-    if(pthread_create(&g2_output_thread,NULL,gen2_output_worker,NULL)!=0)return -1;
+    if(pthread_create(&g2_output_thread,alt111_low_attr(),gen2_output_worker,NULL)!=0)return -1;
     pthread_detach(g2_output_thread);
     g2_workers_started=1;
     return 0;
@@ -3316,9 +3776,11 @@ static OSStatus mibr_session_control(AirPlayReceiverSessionRef session, uint32_t
     e=call_stock_session_control(session,flags,command,qualifier,params,outParams);
     c=flight_command_cstr(command,cbuf,sizeof(cbuf));
 
+    { uint64_t t0 = monotonic_ms();   /* THIS PROJECT: SAL-side lock-wait timing */
     pthread_mutex_lock(&g2_core_lock);
     private111_active = g2_control_session ? 1 : 0;
     pthread_mutex_unlock(&g2_core_lock);
+    g2_lockstat_note(&g2_ls_ctrl, monotonic_ms() - t0); }
 
     logf_u2("GEN2 FLIGHT SessionControl exit session=%p command=%s commandRef=%p rc=%d out=%p private111=%d",
             session,c,(void *)command,(int)e,
@@ -3706,12 +4168,36 @@ static void altscreen111_init(void)
     char active_url[384];
     void *setup,*start,*td,*platform,*control;
     signal(SIGPIPE,SIG_IGN);
+    /* THIS PROJECT: one line per SAL start, so restarts are countable after a drive. */
+    vc111_event("LOAD libaltscreen111 into pid %d (SAL started)",(int)getpid());
     g_enabled=env_i("ALTSCREEN111_ENABLED",1);
+    /* THIS PROJECT: the same switch as a file, read once per SAL start, so the alt screen
+     * can be left undeclared without editing cpu.conf. With it the phone sees a stock
+     * head unit while the library stays loaded -- the A/B for connection drops. */
+    if(access(MIBR_PERSIST_DIR "alt-off",F_OK)==0){
+        g_enabled=0;
+        vc111_event("alt screen NOT declared: " MIBR_PERSIST_DIR "alt-off is present");
+    }
     g_alt_port=env_i("ALTSCREEN111_PORT",6031);
     g_tee_port=env_i("ALTSCREEN111_TEE_PORT",19820);
     g_capture_port=env_i("ALTSCREEN111_CAPTURE_PORT",19821);
     g_width=env_i("ALTSCREEN111_WIDTH",1010);
     g_height=env_i("ALTSCREEN111_HEIGHT",376);
+    /* THIS PROJECT: MIBR_PERSIST_DIR/mibr-carplay111-scale holding 50..99 declares that
+     * percentage of the resolution (even numbers); physical size unchanged. */
+    {
+        char v[16];
+        if(read_trimmed_value(MIBR_PERSIST_DIR "mibr-carplay111-scale",v,sizeof(v))==0){
+            int pct=atoi(v);
+            if(pct>=50 && pct<100){
+                int w0=g_width, h0=g_height;
+                g_width=(g_width*pct/100)&~1;
+                g_height=(g_height*pct/100)&~1;
+                g_scale_pct=pct;
+                (void)w0; (void)h0;   /* logged once SAL is confirmed, below */
+            }
+        }
+    }
     /* Keep MU-target physical geometry; Audi 290x90 is not portable evidence. */
     g_width_mm=env_i("ALTSCREEN111_WIDTH_MM",200);
     g_height_mm=env_i("ALTSCREEN111_HEIGHT_MM",
@@ -3725,6 +4211,12 @@ static void altscreen111_init(void)
     if(access(g_autoshow_disable_marker,F_OK)==0)g_auto_show=0;
     g_viewareas=env_i("ALTSCREEN111_PARITY_VIEWAREAS",1);
     if(access(g_viewareas_marker,F_OK)==0)g_viewareas=1;
+    /* THIS PROJECT: and off by file, to bisect what iOS 27.2.1 objects to in the
+     * declaration (docs/FINDINGS.md). Wins over the marker above. */
+    if(access(MIBR_PERSIST_DIR "alt-viewareas-off",F_OK)==0){
+        g_viewareas=0;
+        vc111_event("view areas NOT declared: " MIBR_PERSIST_DIR "alt-viewareas-off is present");
+    }
     /* Do not inherit Run117/118 legacy UUID/URL env values in the parity build. */
     env_s("ALTSCREEN111_PARITY_UUID",g_alt_uuid,sizeof(g_alt_uuid),ALT_UUID_DEFAULT);
     env_s("ALTSCREEN111_PARITY_URL",g_alt_url,sizeof(g_alt_url),ALT_URL_DEFAULT);
@@ -3751,6 +4243,11 @@ static void altscreen111_init(void)
 #endif
     publish_state(g_enabled ? "initializing" : "disabled");
     if(!g_enabled)return;
+    alt111_low_prio_init();   /* THIS PROJECT: before any thread of ours starts */
+    if(g_scale_pct!=100)
+        vc111_event("resolution scaled to %d%%: %dx%d (mibr-carplay111-scale)",
+                    g_scale_pct,g_width,g_height);
+    g2_feed_monitor_start();   /* THIS PROJECT: also polls the trace flags; see alt111_trace.c */
     if(init_api()!=0){
         g_enabled=0;
         publish_state("error");

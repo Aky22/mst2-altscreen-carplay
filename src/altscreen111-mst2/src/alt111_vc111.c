@@ -201,6 +201,78 @@ static void v_log(const char *fmt, ...)
     if (line[0]) v_append(V_LOG, line, 0);
 }
 
+/* THIS PROJECT: events.log is on the system flash (/tsd), and every event used to be a
+ * stat + fopen + append + fclose there, on whichever thread logged it -- the decoder
+ * thread, the output worker, the stream receiver. A slow flash write then stalled the
+ * video path. Now the calling thread only copies the line into a ring in memory; one
+ * writer thread of its own, below SAL's priority like all of ours, appends it to flash.
+ * The /tmp copy (RAM) is still written directly. If the ring is full the line is dropped
+ * and counted, never waited for. */
+pthread_attr_t *alt111_low_attr(void);   /* libaltscreen111_gen2.c */
+int alt111_in_sal(void);                 /* libaltscreen111_gen2.c */
+#define EV_SLOTS 64
+static char ev_ring[EV_SLOTS][512];
+static unsigned ev_head, ev_count;
+static unsigned long ev_dropped;
+static pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ev_cv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t ev_once = PTHREAD_ONCE_INIT;
+static int ev_thread_ok;
+
+static void *ev_writer(void *arg)
+{
+    static char batch[EV_SLOTS][512];
+    (void)arg;
+    for (;;) {
+        unsigned n = 0, i;
+        unsigned long dropped;
+        pthread_mutex_lock(&ev_lock);
+        while (!ev_count && !ev_dropped) pthread_cond_wait(&ev_cv, &ev_lock);
+        while (ev_count) {
+            memcpy(batch[n++], ev_ring[ev_head], sizeof(batch[0]));
+            ev_head = (ev_head + 1) % EV_SLOTS;
+            --ev_count;
+        }
+        dropped = ev_dropped; ev_dropped = 0;
+        pthread_mutex_unlock(&ev_lock);
+        for (i = 0; i < n; ++i) v_append(V_EVENTS, batch[i], V_EVENTS_CAP);
+        if (dropped) {
+            char line[96];
+            snprintf(line, sizeof(line), "%ld event writer: %lu lines dropped (ring full)\n",
+                     (long)time(NULL), dropped);
+            v_append(V_EVENTS, line, V_EVENTS_CAP);
+        }
+    }
+    return NULL;
+}
+
+static void ev_start(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, alt111_low_attr(), ev_writer, NULL) == 0) {
+        pthread_detach(t);
+        ev_thread_ok = 1;
+    }
+}
+
+static void v_event_line(const char *line)
+{
+    v_append(V_LOG, line, 0);
+    if (!alt111_in_sal()) { v_append(V_EVENTS, line, V_EVENTS_CAP); return; }  /* not SAL: no thread */
+    (void)pthread_once(&ev_once, ev_start);
+    if (!ev_thread_ok) { v_append(V_EVENTS, line, V_EVENTS_CAP); return; }  /* no thread: as before */
+    pthread_mutex_lock(&ev_lock);
+    if (ev_count < EV_SLOTS) {
+        unsigned tail = (ev_head + ev_count) % EV_SLOTS;
+        snprintf(ev_ring[tail], sizeof(ev_ring[0]), "%s", line);
+        ++ev_count;
+    } else {
+        ++ev_dropped;
+    }
+    pthread_cond_signal(&ev_cv);
+    pthread_mutex_unlock(&ev_lock);
+}
+
 /* Use for anything worth having after the car is switched off: every teardown, every
  * watchdog decision, the session coming and going, and the minute heartbeat. */
 static void v_event(const char *fmt, ...)
@@ -209,8 +281,18 @@ static void v_event(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt); v_vformat(line, sizeof(line), fmt, ap); va_end(ap);
     if (!line[0]) return;
-    v_append(V_LOG, line, 0);
-    v_append(V_EVENTS, line, V_EVENTS_CAP);
+    v_event_line(line);
+}
+
+/* The same, for gen2. Added to hunt SAL freezing and restarting: the library load (one
+ * per SAL start, with the pid) and the core-lock timings have to survive the ignition. */
+void vc111_event(const char *fmt, ...)
+{
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt); v_vformat(line, sizeof(line), fmt, ap); va_end(ap);
+    if (!line[0]) return;
+    v_event_line(line);
 }
 
 static uint64_t v_now_us(void)
@@ -753,7 +835,7 @@ static void v_logship_kick(void)
     static int started;
     if (started) return;
     started = 1;
-    if (pthread_create(&th, NULL, v_ship_worker, NULL) != 0) {
+    if (pthread_create(&th, alt111_low_attr(), v_ship_worker, NULL) != 0) {
         started = 0;
         v_log("could not start the log shipper thread");
     }
@@ -946,20 +1028,39 @@ static void v_idle_action(const char *why)
  * session going away. Called from the teardown hook, so there is nothing to infer from
  * frame starvation -- which is what made leaving the CarPlay window on the radio look
  * like a disconnect. */
-void vc111_session_gone(void)
+/* May gen2 send the phone a map command meant for the cockpit (changeMapZoomLevel)?
+ * NULL = yes; otherwise a short reason, for gen2 to log. "On our picture" means our
+ * context is running, is not stepped aside, is showing the phone's stream rather than
+ * the splash, and DisplayManager is capturing the cockpit layer. The last one is the
+ * check the sink itself uses before taking over; FINDINGS notes the capture buffer can
+ * stay set after DisplayManager has stopped, which is acceptable for a gate on a
+ * command that changes nothing on our side. Read from the gen2 control thread without a
+ * lock: plain ints, and a stale answer only lets one harmless command through or holds
+ * one back. */
+const char *vc111_map_gate(void)
+{
+    int capturing = -1;
+    if (v_state != 1) return "cockpit sink not running";
+    if (v_hidden)     return "cockpit sink stepped aside";
+    if (v_splash_on)  return "cockpit shows the splash, not the phone";
+    (void)v_dpy_counter(&capturing);
+    if (capturing != 1)
+        return capturing == 0 ? "DisplayManager is not capturing the cockpit"
+                              : "cockpit display dump unreadable";
+    return NULL;
+}
+
+static void v_gone_now(void)
 {
     if (v_state != 1) return;
     v_idle_action("session torn down");
 }
 
-void vc111_idle_tick(void)
+static void v_idle_now(void)
 {
     char why[64];
     int secs;
-    /* Called once a second from the gen2 output thread, so it is where the shipper gets
-     * started -- before the early returns, since detailed logging is wanted whether or
-     * not we are currently on the cockpit. */
-    v_logship_kick();
+    /* Runs on the decoder thread now; the shipper is started from vc111_idle_tick(). */
     secs = v_idle_s();
     if (v_state != 1 || !v_last_feed) return;
     if ((long)(time(NULL) - v_last_feed) < (long)secs) return;
@@ -981,8 +1082,8 @@ int vc111_wants_data(void)
     return cached;
 }
 
-void vc111_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
-                const uint8_t *avcc_cfg, size_t cfg_len, unsigned idr)
+static void v_feed_now(const uint8_t *au, size_t n, unsigned nal_len_size,
+                       const uint8_t *avcc_cfg, size_t cfg_len, unsigned idr)
 {
     char url[768];
     const char *out;
@@ -1160,3 +1261,223 @@ void vc111_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
         p = end;
     }
 }
+
+
+/* ---- the decoder runs on its own thread ----------------------------------- */
+/*
+ * THIS PROJECT. The push to mm-renderer can take up to 2 s (measured: "took 2001 ms",
+ * every push still succeeding -- the 300 ms TimerTimeout does not bind on this server),
+ * worst right after the stream (re)starts. It used to run on the gen2 output worker:
+ *
+ *   - under g2_core_lock, it held the receiver off the phone's socket; the phone's alt
+ *     stream stalled and the phone dropped the session (-6753);
+ *   - outside the lock, the output worker fell behind, gen2's 16-frame queue overflowed
+ *     in half a second, the consumer was reset and only re-attached ~50 s later -- a
+ *     cockpit that refreshed once a minute.
+ *
+ * So the decoder's pace must reach neither. vc111_feed() now only copies the frame into
+ * a small buffer of our own and returns; this thread does the pushing. If the decoder
+ * falls behind and the buffer fills, everything queued is dropped, a keyframe is asked
+ * for (answered in ~150 ms), and frames are discarded until it arrives -- H.264 cannot
+ * resume on a P-frame. The cockpit pauses for the length of the stall; the phone's stream
+ * and the session never see it.
+ *
+ * Everything that touches the mm-renderer context runs here: the feed, the idle check and
+ * the session-gone teardown. The latter two used to run on the output worker and on SAL's
+ * teardown thread, unsynchronised with the feed.
+ */
+/* ~3 s at 20 fps. The decoder push sometimes blocks for ~2 s right after a keyframe;
+ * with 12 slots (0.6 s at 20 fps) that overflowed, the queue was dropped, and the wait
+ * for the next keyframe started over -- one frame, then frozen again. With room for the
+ * hiccup it shows as a short lag that the decoder then catches up on. */
+#define VQ_SLOTS 64
+#define VQ_BYTES (8u * 1024u * 1024u)
+#define VQ_SLOW_MS 500u
+
+struct vq_item { uint8_t *p; size_t n; unsigned idr; };
+static struct vq_item vq[VQ_SLOTS];
+static unsigned vq_head, vq_count;
+static size_t vq_bytes;
+static uint8_t vq_cfg[4096];
+static size_t vq_cfg_len;
+static unsigned vq_nal;
+static int vq_need_idr, vq_gone, vq_started;
+static unsigned long vq_dropped, vq_drop_events;
+static pthread_mutex_t vq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vq_cv = PTHREAD_COND_INITIALIZER;
+
+static uint64_t vq_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Caller holds vq_lock. */
+static unsigned vq_clear_locked(void)
+{
+    unsigned k = vq_count;
+    while (vq_count) {
+        free(vq[vq_head].p);
+        vq[vq_head].p = NULL;
+        vq_head = (vq_head + 1) % VQ_SLOTS;
+        --vq_count;
+    }
+    vq_bytes = 0;
+    return k;
+}
+
+static void *vq_thread(void *arg)
+{
+    static uint8_t cfg[sizeof(vq_cfg)];
+    (void)arg;
+    for (;;) {
+        struct vq_item it;
+        size_t cfg_len;
+        unsigned nal;
+        int gone;
+        uint64_t t0, took;
+
+        pthread_mutex_lock(&vq_lock);
+        if (!vq_count && !vq_gone) {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec += 1;
+            (void)pthread_cond_timedwait(&vq_cv, &vq_lock, &until);
+        }
+        gone = vq_gone; vq_gone = 0;
+        if (!vq_count || gone) {
+            pthread_mutex_unlock(&vq_lock);
+            if (gone) v_gone_now();
+            else v_idle_now();                /* a second with no frames: the idle check */
+            continue;
+        }
+        it = vq[vq_head];
+        vq[vq_head].p = NULL;
+        vq_head = (vq_head + 1) % VQ_SLOTS;
+        --vq_count;
+        vq_bytes -= it.n;
+        cfg_len = vq_cfg_len;
+        memcpy(cfg, vq_cfg, cfg_len);
+        nal = vq_nal;
+        pthread_mutex_unlock(&vq_lock);
+
+        t0 = vq_now_ms();
+        v_feed_now(it.p, it.n, nal, cfg_len ? cfg : NULL, cfg_len, it.idr);
+        took = vq_now_ms() - t0;
+        free(it.p);
+        if (took >= VQ_SLOW_MS) {
+            static uint64_t last_line;
+            uint64_t now = vq_now_ms();
+            if (now - last_line >= 5000u) {
+                v_event("decoder push took %llu ms (%s frame; %u of %u queued now; frames dropped "
+                        "so far: %lu in %lu bursts)", (unsigned long long)took,
+                        it.idr ? "key" : "normal", vq_count, (unsigned)VQ_SLOTS,
+                        vq_dropped, vq_drop_events);
+                last_line = now;
+            }
+        }
+    }
+    return NULL;
+}
+
+static pthread_once_t vq_once = PTHREAD_ONCE_INIT;
+static void vq_create(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, alt111_low_attr(), vq_thread, NULL) == 0) { pthread_detach(t); vq_started = 1; }
+    else v_event("decoder thread could not start");
+}
+/* Reached from the output worker and from SAL's teardown thread. */
+static void vq_start_once(void) { (void)pthread_once(&vq_once, vq_create); }
+
+void vc111_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
+                const uint8_t *avcc_cfg, size_t cfg_len, unsigned idr)
+{
+    uint8_t *copy;
+    int ask = 0;
+
+    if (!au || !n || v_state < 0) return;
+    vq_start_once();
+    if (!vq_started) return;
+
+    pthread_mutex_lock(&vq_lock);
+    if (vq_need_idr && !idr) {
+        /* Waiting for a keyframe. Keep asking: one request was once never answered, and
+         * with only that one the cockpit stayed frozen for 3 minutes (4000 frames
+         * dropped) until an unrelated turn event happened to ask again -- the phone
+         * then answered in 110 ms. Every 1.5 s, rate-limited log. */
+        static uint64_t last_reask, last_line;
+        uint64_t now = vq_now_ms();
+        unsigned long dropped = ++vq_dropped;
+        pthread_mutex_unlock(&vq_lock);
+        if (now - last_reask >= 1500u) {
+            last_reask = now;
+            v_ask_keyframe();
+            if (now - last_line >= 10000u) {
+                last_line = now;
+                v_event("still waiting for a keyframe: asked again (frames dropped so far: %lu)",
+                        dropped);
+            }
+        }
+        return;
+    }
+    if (idr) vq_need_idr = 0;
+    if (vq_count == VQ_SLOTS || vq_bytes + n > VQ_BYTES) {
+        /* The decoder is behind. Drop what is queued and restart on a keyframe. */
+        vq_dropped += vq_clear_locked();
+        ++vq_drop_events;
+        if (!idr) { ++vq_dropped; vq_need_idr = 1; ask = 1; }
+    }
+    pthread_mutex_unlock(&vq_lock);
+    if (ask) {
+        static uint64_t last_ask;
+        uint64_t now = vq_now_ms();
+        if (now - last_ask >= 1000u) {        /* the phone answers in ~150 ms */
+            last_ask = now;
+            v_ask_keyframe();
+            v_log("decoder behind: queue dropped, keyframe requested (dropped=%lu bursts=%lu)",
+                  vq_dropped, vq_drop_events);
+        }
+        return;
+    }
+
+    copy = (uint8_t *)malloc(n);
+    if (!copy) return;
+    memcpy(copy, au, n);
+    pthread_mutex_lock(&vq_lock);
+    if (vq_count < VQ_SLOTS && (!vq_need_idr || idr)) {
+        unsigned tail = (vq_head + vq_count) % VQ_SLOTS;
+        vq[tail].p = copy; vq[tail].n = n; vq[tail].idr = idr;
+        ++vq_count; vq_bytes += n; copy = NULL;
+        vq_nal = nal_len_size;
+        if (avcc_cfg && cfg_len && cfg_len <= sizeof(vq_cfg)) {
+            memcpy(vq_cfg, avcc_cfg, cfg_len);
+            vq_cfg_len = cfg_len;
+        }
+        pthread_cond_signal(&vq_cv);
+    }
+    pthread_mutex_unlock(&vq_lock);
+    free(copy);                                /* NULL unless it could not be queued */
+}
+
+/* Called once a second from the gen2 output thread while it is idle. The idle check
+ * itself now runs on the decoder thread; only the shipper start stays here, so detailed
+ * logging starts even before the first frame. */
+void vc111_idle_tick(void)
+{
+    v_logship_kick();
+}
+
+/* From SAL's teardown hook: hand it to the decoder thread, which owns the context. */
+void vc111_session_gone(void)
+{
+    vq_start_once();
+    pthread_mutex_lock(&vq_lock);
+    vq_dropped += vq_clear_locked();
+    vq_need_idr = 1;                           /* a new session starts on a keyframe */
+    vq_gone = 1;
+    pthread_cond_signal(&vq_cv);
+    pthread_mutex_unlock(&vq_lock);
+}
+
