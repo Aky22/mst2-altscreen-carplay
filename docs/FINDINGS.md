@@ -1241,3 +1241,30 @@ and the wait for a keyframe began again. Re-asking alone would make that a slide
 so the queue now holds ~3 s (64 frames / 8 MiB): a 2 s hiccup becomes a short lag. The
 slow-push line now says whether the slow frame was a keyframe and how full the queue
 is. Why the renderer blocks for 2 s is still open.
+
+### The USB link breaks at the NCM level before each stall (6 Dec 2026)
+
+20 fps, three link stalls in two minutes (09:31:46, 09:32:23, 09:33:47 local), each
+followed by `-6753`. One began less than a second after the stream connected, so lower
+fps reduces them but does not remove them.
+
+The interface counters settle which side goes quiet. On `carplay0` (the phone link)
+between the two censuses of the first stall, ~3 s apart: **in +1 packet**, out +3, and
+no input errors or drops. Nothing arrives from the phone, and the head unit's network
+layer reports no loss.
+
+The full system log shows why: the USB NCM driver logs `ncm_bulkout_cbf() NTH16
+mismatch` (severity 2) -- a USB transfer whose NCM header does not validate. These come
+in bursts right before every stall: 08:31:38/:41/:44 before the 08:31:44 stall,
+08:32:21 before 08:32:22, and twenty between 08:33:28 and :44 before 08:33:45 (UTC). The
+stable 20 fps drive of 5 Dec had 55 of them in nine minutes without a stall. So the link
+below TCP is damaging or truncating transfers; a few are survived, a dense burst kills
+the link for seconds, and SAL drops the session. CPU was 60-100% with CarPlay up (44-46%
+without), but the third stall came at 60-87%, so CPU alone does not explain it.
+
+Open: whether stock CarPlay (`alt-off`) shows these errors too. If it does, the link
+was marginal before (cable, port, the car's USB hub, or the head unit's NCM driver with
+iOS 27) and the cockpit stream only pushes it over the edge; if not, our stream causes
+them. Gen2 frame-queue resets now also go to events.log, so a broken cockpit picture
+(seen after a 90-degree turn, in a ride whose verbose log the reboot wiped) can be
+traced; collect prints the NCM errors per minute.

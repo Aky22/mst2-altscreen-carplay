@@ -1527,6 +1527,11 @@ static int gen2_video_submit_au(const uint8_t *p, size_t n, int *accepted, int *
     pthread_mutex_unlock(&g2_core_lock);
     if (rc == ALT111_RESTART_CONSUMER || rc < 0) {
         logf_u2("gen2 video AU rc=%d body=%zu -> consumer reset", rc, n);
+        /* THIS PROJECT: frames are lost here (queue overflow), and the verbose log does
+         * not survive the ignition reboot; a broken picture after a turn could not be
+         * traced. One persistent line per reset. */
+        vc111_event("gen2 frame queue reset (rc=%d, AU of %zu bytes): frames lost until the "
+                    "consumer re-attaches", rc, n);
         gen2_close_consumer();
     }
     return rc;

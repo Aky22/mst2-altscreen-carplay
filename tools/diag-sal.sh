@@ -95,8 +95,12 @@ ls -l \$D") || { echo "$STAGE_OUT"; echo "ABORT: bundling on the unit failed"; e
     cat "$OUT/state.txt" 2>/dev/null
     echo
     echo "== SAL restarts (LOAD = one SAL start), core-lock STUCK/SLOW, receiver stalls, teardowns"
-    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|RX |SOCKETS|IFSTATS|io pid|decoder|session torn|SINK DISABLED|tearing|heartbeat' \
+    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|RX |SOCKETS|IFSTATS|io pid|decoder|keyframe|frame queue reset|session torn|SINK DISABLED|tearing|heartbeat' \
         "$OUT/altscreen111.log" "$OUT/cpvc_111.log" "$OUT/events.log" 2>/dev/null | tail -40 || true
+    # USB link health: the NCM driver logs a broken transfer header as "NTH16 mismatch";
+    # bursts of these came before every link stall seen so far.
+    echo; echo "== USB link (NCM) errors per minute, from the system log (UTC)"
+    LC_ALL=C grep -a 'NTH16' "$OUT/slog.txt" 2>/dev/null | awk '{print $3}' | cut -c1-5 | uniq -c || true
     echo; echo "Saved in $OUT"
     ;;
 watch)
