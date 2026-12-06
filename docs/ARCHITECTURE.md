@@ -41,6 +41,51 @@ The hook (`libaltscreen111.so`, LD_PRELOADed into SAL) advertises the alt screen
 Type-111 and feeds its **own** context. SAL's session is untouched — that is what makes two
 independent displays possible.
 
+## Cockpit helper process
+
+Since December 2026 the cockpit picture is driven from a process of its own, `cpvc111d`,
+not from inside SAL:
+
+```
+SAL (libaltscreen111.so)                         cpvc111d
+  receive stream 111, decrypt, parse
+  copy each access unit ──> /dev/shmem/mibr-cpvc111 ──> queue ──> mm-renderer pushes
+  (never waits; full = drop + keyframe)    2 MB ring       watchdog, splash, dpy-6 reads,
+                                                           USB-stick logging
+```
+
+**Why.** The decoder push blocks for up to 2 s, and the watchdog, splash and log shipping
+all did file and IPC work -- on SAL's priority and CPU budget, inside the process whose
+failure takes the head unit down. Moving our threads below SAL's priority *inside* SAL
+froze it (SAL joins our receiver thread during session setup). In a separate process the
+same priority drop is safe: nothing in SAL waits on the helper.
+
+**Rules on SAL's side** (`src/alt111_cockpit.c`):
+
+- no cross-process lock; the ring is lock-free single-producer/single-consumer, and the only
+  kernel call is `sem_post`, which never blocks;
+- a full ring drops the frame and asks for a keyframe, backing off from 1.5 s to 12 s while
+  it waits, so a starved helper cannot keep the USB link busy with keyframes;
+- the helper is spawned from our output worker thread, never from one of SAL's:
+  - clean environment (no `LD_PRELOAD`), stdio on `/dev/null`;
+  - its own process group, no zombie;
+  - priority one step below SAL's (`/tsd/var/cpvc/cockpit-helper-prio` overrides);
+- at most one start per 30 s and five per SAL start. A helper whose heartbeat stops for
+  30 s is killed and replaced. A pid is adopted or killed only after `/proc/<pid>/exefile`
+  says it is `cpvc111d`.
+
+**What survives what.**
+- If the helper dies, the cockpit freezes or shows the built-in map until the next start.
+  SAL and the CarPlay session carry on.
+- If SAL restarts, the helper keeps running, ends the session on its side, and the new SAL
+  adopts it.
+
+**Switches.**
+- `/tsd/var/cpvc/cockpit-inproc` runs the sink inside SAL as before. The same happens
+  automatically when `/tsd/lib/mibr/cpvc111d` is missing.
+- Lines of the helper in `cpvc_111.log` and `events.log` start with `cpvc111d:`. SAL's
+  side of the hand-over logs `cockpit:`.
+
 ## Output URL
 
 ```

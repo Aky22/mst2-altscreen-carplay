@@ -25,7 +25,8 @@ The tools default to `192.168.1.4` for the unit; override with `UNIT_HOST=x.x.x.
 ./build.sh
 ```
 
-→ `build/mst2/libaltscreen111.so`, `build/mst2/alt111-dump`
+→ `build/mst2/libaltscreen111.so`, `build/mst2/cpvc111d` (the cockpit helper process),
+`build/mst2/alt111-dump`
 
 ## Install
 
@@ -33,7 +34,7 @@ The tools default to `192.168.1.4` for the unit; override with `UNIT_HOST=x.x.x.
 tools/deploy.sh
 ```
 
-Copies the library to `/tsd/lib/mibr/` and reboots. It does **not** touch `cpu.conf` —
+Copies the library and the cockpit helper `cpvc111d` to `/tsd/lib/mibr/` and reboots. It does **not** touch `cpu.conf` —
 add this once by hand in the `service iMX6.SAL` block (`/tsd/etc/system/cpu.conf`, ~line 607):
 
 ```
@@ -96,7 +97,17 @@ tools/disable.sh [permanent|off]
 tools/restore-stock.sh
 ```
 
-Full uninstall: also delete `/tsd/lib/mibr/libaltscreen111.so`, remove the
+The cockpit runs in its own process, `cpvc111d`, started by the library (see
+[ARCHITECTURE.md](ARCHITECTURE.md#cockpit-helper-process)). To run it inside SAL as
+before, without a rebuild:
+
+```bash
+tools/unit.py "touch /tsd/var/cpvc/cockpit-inproc"     # takes effect at the next SAL start
+tools/unit.py "rm /tsd/var/cpvc/cockpit-inproc"        # back to the helper
+```
+
+Full uninstall: also delete `/tsd/lib/mibr/libaltscreen111.so` and
+`/tsd/lib/mibr/cpvc111d`, remove the
 `:/tsd/lib/mibr/libaltscreen111.so` suffix from `cpu.conf`, reboot.
 
 ## Rules learned the hard way

@@ -61,6 +61,7 @@ rm -rf \$D; mkdir -p \$D
 echo '== SAL'; pidin -p $SAL | head -3
 pidin -p $SAL mem | head -4
 echo '== hook loaded?'; pidin -p $SAL mem | grep -i altscreen | head -1
+echo '== cockpit helper'; pidin -p cpvc111d 2>/dev/null | head -4; pidin -p cpvc111d mem 2>/dev/null | head -3; ls -l /dev/shmem/mibr-cpvc111 2>/dev/null
 echo '== SAL block in cpu.conf (restart policy, LD_PRELOAD)'
 grep -n 'service iMX6.SAL' /tsd/etc/system/cpu.conf; grep -n -i 'LD_PRELOAD' /tsd/etc/system/cpu.conf
 echo '== crash dumps'
@@ -95,7 +96,7 @@ ls -l \$D") || { echo "$STAGE_OUT"; echo "ABORT: bundling on the unit failed"; e
     cat "$OUT/state.txt" 2>/dev/null
     echo
     echo "== SAL restarts (LOAD = one SAL start), core-lock STUCK/SLOW, receiver stalls, teardowns"
-    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|RX |SOCKETS|IFSTATS|io pid|decoder|keyframe|frame queue reset|session torn|SINK DISABLED|tearing|heartbeat' \
+    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|RX |SOCKETS|IFSTATS|io pid|decoder|keyframe|frame queue reset|session torn|SINK DISABLED|tearing|heartbeat|cockpit:|cpvc111d:' \
         "$OUT/altscreen111.log" "$OUT/cpvc_111.log" "$OUT/events.log" 2>/dev/null | tail -40 || true
     # USB link health: the NCM driver logs a broken transfer header as "NTH16 mismatch";
     # bursts of these came before every link stall seen so far.

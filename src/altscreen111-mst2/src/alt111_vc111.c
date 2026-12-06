@@ -182,9 +182,13 @@ static void v_append(const char *path, const char *line, long cap)
     fclose(f);
 }
 
+/* THIS PROJECT: "" inside SAL, "cpvc111d: " in the cockpit helper process, so the
+ * shared logs say which process wrote a line. */
+const char *alt111_log_tag = "";
+
 static void v_vformat(char *buf, size_t n, const char *fmt, va_list ap)
 {
-    int k = snprintf(buf, n, "%ld ", (long)time(NULL));
+    int k = snprintf(buf, n, "%ld %s", (long)time(NULL), alt111_log_tag);
     if (k < 0 || (size_t)k >= n) { buf[0] = '\0'; return; }
     k += vsnprintf(buf + k, n - (size_t)k, fmt, ap);
     if (k < 0) { buf[0] = '\0'; return; }
@@ -639,6 +643,10 @@ static void v_ask_keyframe(void)
     v_kf_asked++;
 }
 
+/* THIS PROJECT: for the SAL side of the cockpit helper (alt111_cockpit.c). The marker
+ * file is the hand-over either way: gen2, in SAL, consumes it and sends forceKeyFrame. */
+void alt111_ask_keyframe(void) { v_ask_keyframe(); }
+
 /* read the composition counter from the dpy-6 dump, and whether capture is active */
 static unsigned long v_dpy_counter(int *capturing)
 {
@@ -1044,17 +1052,37 @@ static void v_idle_action(const char *why)
  * command that changes nothing on our side. Read from the gen2 control thread without a
  * lock: plain ints, and a stale answer only lets one harmless command through or holds
  * one back. */
-const char *vc111_map_gate(void)
+/* THIS PROJECT: as a code, so the cockpit helper can publish it to SAL (CK_GATE_*). */
+int sink_map_gate_code(void)
 {
     int capturing = -1;
-    if (v_state != 1) return "cockpit sink not running";
-    if (v_hidden)     return "cockpit sink stepped aside";
-    if (v_splash_on)  return "cockpit shows the splash, not the phone";
+    if (v_state != 1) return 1;
+    if (v_hidden)     return 2;
+    if (v_splash_on)  return 3;
     (void)v_dpy_counter(&capturing);
-    if (capturing != 1)
-        return capturing == 0 ? "DisplayManager is not capturing the cockpit"
-                              : "cockpit display dump unreadable";
-    return NULL;
+    if (capturing != 1) return capturing == 0 ? 4 : 5;
+    return 0;
+}
+
+const char *sink_gate_text(int code)
+{
+    switch (code) {
+    case 0:  return NULL;
+    case 1:  return "cockpit sink not running";
+    case 2:  return "cockpit sink stepped aside";
+    case 3:  return "cockpit shows the splash, not the phone";
+    case 4:  return "DisplayManager is not capturing the cockpit";
+    case 5:  return "cockpit display dump unreadable";
+    default: return "cockpit helper not running";
+    }
+}
+
+int sink_state(void) { return v_state; }
+
+/* Configured and not switched off: what decides whether the stream is wanted at all. */
+int sink_configured(void)
+{
+    return !v_off() && v_pick(V_URLF, V_URLF_P) != NULL;
 }
 
 static void v_gone_now(void)
@@ -1079,7 +1107,7 @@ static void v_idle_now(void)
   * need an external consumer on 127.0.0.1:19820 -- without one the data used to be
   * dropped before it ever got here. Cheap: the file is only stat'ed occasionally and the
   * result cached in between. */
-int vc111_wants_data(void)
+int sink_wants_data(void)
 {
     static unsigned tick;
     static int cached;
@@ -1398,8 +1426,8 @@ static void vq_create(void)
 /* Reached from the output worker and from SAL's teardown thread. */
 static void vq_start_once(void) { (void)pthread_once(&vq_once, vq_create); }
 
-void vc111_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
-                const uint8_t *avcc_cfg, size_t cfg_len, unsigned idr)
+void sink_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
+               const uint8_t *avcc_cfg, size_t cfg_len, unsigned idr)
 {
     uint8_t *copy;
     int ask = 0;
@@ -1471,13 +1499,13 @@ void vc111_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
 /* Called once a second from the gen2 output thread while it is idle. The idle check
  * itself now runs on the decoder thread; only the shipper start stays here, so detailed
  * logging starts even before the first frame. */
-void vc111_idle_tick(void)
+void sink_idle_tick(void)
 {
     v_logship_kick();
 }
 
 /* From SAL's teardown hook: hand it to the decoder thread, which owns the context. */
-void vc111_session_gone(void)
+void sink_session_gone(void)
 {
     vq_start_once();
     pthread_mutex_lock(&vq_lock);
