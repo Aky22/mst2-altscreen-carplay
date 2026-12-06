@@ -97,6 +97,26 @@ tools/disable.sh [permanent|off]
 tools/restore-stock.sh
 ```
 
+### On the unit itself: the "CarPlay cockpit" GEM screen
+
+```bash
+tools/install-gem-menu.sh            # once; restart the unit for the screen to appear
+tools/install-gem-menu.sh remove
+```
+
+Green Engineering Menu (hold MENU ~10 s) → **CarPlay cockpit**:
+
+| button | does | restart |
+|---|---|---|
+| Cockpit OFF | sets `alt-off`: no alt screen declared, the phone sees a stock head unit | yes, automatic |
+| Cockpit ON | removes `alt-off` and both kill switches | yes, automatic |
+| Hide the cockpit picture now | `/tmp/cpvc_off`: built-in map back within seconds; the phone still streams | no |
+| Show the cockpit picture again | removes `/tmp/cpvc_off` | no |
+
+Every press is written to `events.log` (`GEM button: …`). Needs GEM enabled, as it is
+wherever the MIB STD2 Toolbox screens show up; the restart uses the Toolbox's
+`util_reboot.sh`.
+
 The cockpit runs in its own process, `cpvc111d`, started by the library (see
 [ARCHITECTURE.md](ARCHITECTURE.md#cockpit-helper-process)). To run it inside SAL as
 before, without a rebuild:

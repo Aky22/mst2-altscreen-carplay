@@ -18,6 +18,9 @@ def remote_size(f, name):
     for l in lines:
         parts = l.split()
         if parts and parts[-1] == name:
+            # ls -l layout: perms links owner group SIZE month day time name. Small
+            # files (GEM scripts) are below the heuristic's 1000-byte floor.
+            if len(parts) >= 9 and parts[4].isdigit(): return int(parts[4])
             for tok in parts[1:]:
                 if tok.isdigit() and int(tok) > 1000: return int(tok)
     return "not listed"
