@@ -1336,3 +1336,30 @@ the same as before. Parser: `include/alt111_sps.h`, host test `tools/test-sps-si
 Unrelated to the missing pixel: that is the *output window* (`dstw=1023`), one column of
 the stock map left visible so composition and capture keep running
 ([ARCHITECTURE.md](ARCHITECTURE.md)). It does not depend on the stream's size.
+
+### Helper at priority 9 starved the decoder; keyframe requests every 4.6 s (7 Dec 2026)
+
+Drive with the working helper (`unit-logs/sal-diag-20261207-123155`), helper one step below
+SAL (9):
+
+| session | decoder throughput (`heartbeat sent=`) |
+|---|---|
+| in-SAL sink, priority 10 (6 Dec, for comparison) | +1200 per minute (20 fps) |
+| helper, native | picture only after 3 min, then +608, +246 |
+| helper, 80 % | +204 to +210 (about 3.4 fps), pushes 1.0-1.7 s each |
+| helper, 50 % | never past "waiting for a keyframe" |
+
+The decoder's messages run in mm-renderer at the sender's priority; with CarPlay up the
+CPU is busy at 10, so at 9 it got the leftovers. The 64-frame queue overflowed every 4-5 s
+and every overflow asked the phone for a keyframe -- about 60 `forceKeyFrame` in five
+minutes, each a burst on the USB link that stalls under load (the 1.5-2.5 s
+`RX waiting ... 0 bytes` stalls are in every session again).
+
+Changes: the helper runs at SAL's priority by default (`cockpit-helper-prio` still
+overrides) -- safe there, since nothing in SAL waits on it. A lagging decoder's keyframe
+requests back off from 1.5 s to 16 s, reset once a keyframe arrives 30 s after the last
+overflow. The scaled-stream results above are confounded by the starvation; retest 80 at
+priority 10 before drawing conclusions about the resolution.
+
+Scale is read once per SAL start: the drive's end was still at 80 % although the file
+said 50.

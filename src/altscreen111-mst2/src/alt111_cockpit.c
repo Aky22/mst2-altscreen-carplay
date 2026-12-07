@@ -211,17 +211,19 @@ static int ck_mode_get(void)
     return ck_mode;
 }
 
-/* Helper priority: SAL's thread priority minus one unless the file says otherwise. The
- * helper's decoder messages run in mm-renderer at the helper's priority, so the cockpit
- * yields to SAL and its main screen -- and nothing in SAL waits on it, which is what made
- * the same idea inside SAL freeze it. */
+/* Helper priority: SAL's own unless the file says otherwise. It was SAL's minus one, and
+ * the 7 Dec drive showed what that costs: the helper's decoder messages run in mm-renderer
+ * at the helper's priority, and with CarPlay up the CPU is busy at priority 10 -- the
+ * decoder managed 3-10 frames a second instead of 20, overflowed every few seconds and
+ * kept asking the phone for keyframes. At SAL's priority it competes as the in-SAL sink
+ * always did; what keeps SAL safe is that nothing in SAL waits on the helper. */
 static int ck_helper_prio(int *policy)
 {
     struct sched_param sp;
     int pol = SCHED_RR, cur = 10, want;
     FILE *f;
     if (pthread_getschedparam(pthread_self(), &pol, &sp) == 0) cur = sp.sched_priority;
-    want = cur > 1 ? cur - 1 : 1;
+    want = cur;
     f = fopen(CK_PRIO_FILE, "r");
     if (f) {
         int v = 0;

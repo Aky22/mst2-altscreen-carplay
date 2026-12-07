@@ -1480,6 +1480,28 @@ static void vq_create(void)
 /* Reached from the output worker and from SAL's teardown thread. */
 static void vq_start_once(void) { (void)pthread_once(&vq_once, vq_create); }
 
+/* THIS PROJECT: how often a lagging decoder may ask the phone for a keyframe. Every
+ * answer is a burst of several times a normal frame on the USB link that drops under
+ * load. The drive of 7 Dec had a decoder that could not keep up (helper at priority 9)
+ * and asked about every 4.6 s for minutes. Now the gap doubles from 1.5 s to 16 s while
+ * the decoder keeps falling behind, and is reset once a keyframe arrives after 30 s
+ * without an overflow. Both request sites share it. */
+static uint64_t vq_kf_last, vq_kf_gap = 1500u, vq_overflow_at;
+
+/* 1 = ask now. */
+static int now_ok_since_overflow(void)
+{
+    return !vq_overflow_at || vq_now_ms() - vq_overflow_at >= 30000u;
+}
+
+static int vq_kf_due(uint64_t now)
+{
+    if (vq_kf_last && now - vq_kf_last < vq_kf_gap) return 0;
+    vq_kf_last = now;
+    if (vq_kf_gap < 16000u) vq_kf_gap *= 2u;
+    return 1;
+}
+
 void sink_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
                const uint8_t *avcc_cfg, size_t cfg_len, unsigned idr)
 {
@@ -1495,13 +1517,12 @@ void sink_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
         /* Waiting for a keyframe. Keep asking: one request was once never answered, and
          * with only that one the cockpit stayed frozen for 3 minutes (4000 frames
          * dropped) until an unrelated turn event happened to ask again -- the phone
-         * then answered in 110 ms. Every 1.5 s, rate-limited log. */
-        static uint64_t last_reask, last_line;
+         * then answered in 110 ms. Backing off from 1.5 s (vq_kf_due), rate-limited log. */
+        static uint64_t last_line;
         uint64_t now = vq_now_ms();
         unsigned long dropped = ++vq_dropped;
         pthread_mutex_unlock(&vq_lock);
-        if (now - last_reask >= 1500u) {
-            last_reask = now;
+        if (vq_kf_due(now)) {
             v_ask_keyframe();
             if (now - last_line >= 10000u) {
                 last_line = now;
@@ -1511,22 +1532,24 @@ void sink_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
         }
         return;
     }
-    if (idr) vq_need_idr = 0;
+    if (idr) {
+        vq_need_idr = 0;
+        if (now_ok_since_overflow()) vq_kf_gap = 1500u;
+    }
     if (vq_count == VQ_SLOTS || vq_bytes + n > VQ_BYTES) {
         /* The decoder is behind. Drop what is queued and restart on a keyframe. */
+        vq_overflow_at = vq_now_ms();
         vq_dropped += vq_clear_locked();
         ++vq_drop_events;
         if (!idr) { ++vq_dropped; vq_need_idr = 1; ask = 1; }
     }
     pthread_mutex_unlock(&vq_lock);
     if (ask) {
-        static uint64_t last_ask;
-        uint64_t now = vq_now_ms();
-        if (now - last_ask >= 1000u) {        /* the phone answers in ~150 ms */
-            last_ask = now;
+        if (vq_kf_due(vq_now_ms())) {
             v_ask_keyframe();
-            v_log("decoder behind: queue dropped, keyframe requested (dropped=%lu bursts=%lu)",
-                  vq_dropped, vq_drop_events);
+            v_log("decoder behind: queue dropped, keyframe requested (dropped=%lu bursts=%lu, "
+                  "next request no sooner than %llu ms)", vq_dropped, vq_drop_events,
+                  (unsigned long long)vq_kf_gap);
         }
         return;
     }
