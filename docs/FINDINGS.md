@@ -1363,3 +1363,32 @@ priority 10 before drawing conclusions about the resolution.
 
 Scale is read once per SAL start: the drive's end was still at 80 % although the file
 said 50.
+
+### Helper at priority 10: 20 fps, no keyframe storm; the drop came from iAP2 (7 Dec 2026)
+
+`unit-logs/sal-diag-20261207-131046`, build 529eb1d.
+
+- **Decoder:** 1190-1209 frames a minute in both sessions, the first one at 50 % scale
+  (504x188, coded 512x192) -- so 50 % decodes fine once the helper is not starved.
+  0 `forceKeyFrame` in the hook log, no `decoder behind`, no `RX waiting` stall.
+- **One real drop, 12:06:36 UTC.** No stream stall, no NCM error (one NTH16 at 12:08, after
+  it); the `/feedback` keepalives ran every 2 s up to 250 ms before the teardown. The system
+  log names the cause:
+  ```
+  IAP2Service  updateLocationInformation - Device timed out.
+  CarPlayConnector  connection state=SalConnectionState::FailedIAP2Hangs
+  CarPlayConnector  actionStopIAP2 -> killAll() ... terminate <iap2 process>
+  ```
+  SAL sends the car's position to the phone over iAP2 (the phone asks for GPGGA/GPRMC every
+  250 ms and PASCD every 20 ms). The phone did not answer one update in time, SAL declared
+  iAP2 hung, killed it, and the session went (-6753). The 6 Dec drive has the same line 9
+  times. Whether it also happens with `alt-off` is the open question: if it does not, the
+  second video stream is loading the phone or the shared USB link enough to delay iAP2.
+  The iAP2 process's own log is lost with it (the restarted one overwrites it).
+  (The 12:10:51 disconnect was the phone being unplugged.)
+- **Every cockpit frame dropped by mm-renderer after decoding:** from the moment the
+  helper's context exists, `VideoCard1:PostBuffer behind MediaClock by -200000..-250000
+  ... DROPPING FRAMES!` -- 1200 a minute, every frame. Earlier drives (sink inside SAL)
+  had 86-207 such lines per collect. The PTS is the push time, so decode latency alone makes
+  a frame late. Opt-in test: `pts-lead-ms` (0..2000, default 0) sets the PTS that far
+  ahead.

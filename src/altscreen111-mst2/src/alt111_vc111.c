@@ -931,6 +931,37 @@ static int v_secs(const char *a, const char *b, int dflt)
 static int v_nocap_s(void) { return v_secs(V_NOCAPSEC, V_NOCAPSEC_P, 60); }
 static int v_stall_s(void) { return v_secs(V_STALLSEC, V_STALLSEC_P, 4); }
 
+/* THIS PROJECT: how far ahead of "now" a frame's PTS is set, in ms (0..2000, default 0).
+ * The PTS is the push time; mm-renderer's screen writer compares it with its media clock
+ * after decoding and drops a frame that is late. On 7 Dec the cockpit context logged
+ * "VideoCard1:PostBuffer behind MediaClock by -200000..-250000 ... DROPPING FRAMES!" for
+ * every frame (1200 a minute) -- decoded and then thrown away. A lead larger than that
+ * latency should let them through; it also delays the picture by the lead minus the
+ * latency. /tmp/cpvc_pts-lead-ms (session) or /tsd/var/cpvc/pts-lead-ms; read every 5 s. */
+#define V_PTSLEAD   "/tmp/cpvc_pts-lead-ms"
+#define V_PTSLEAD_P V_DIR "pts-lead-ms"
+static uint64_t v_pts_lead_us(void)
+{
+    static time_t at;
+    static unsigned ms;
+    time_t now = time(NULL);
+    if (!at || now - at >= 5) {
+        const char *p = v_pick(V_PTSLEAD, V_PTSLEAD_P);
+        unsigned v = 0;
+        at = now;
+        if (p) {
+            FILE *f = fopen(p, "r");
+            if (f) {
+                if (fscanf(f, "%u", &v) != 1 || v > 2000u) v = 0;
+                fclose(f);
+            }
+        }
+        if (v != ms) v_event("PTS lead %u ms (was %u)", v, ms);
+        ms = v;
+    }
+    return (uint64_t)ms * 1000u;
+}
+
 static void v_watchdog(void)
 {
     static unsigned long last_counter, last_sent;
@@ -1302,7 +1333,7 @@ static void v_feed_now(const uint8_t *au, size_t n, unsigned nal_len_size,
         strncpy(v_used, out, sizeof(v_used) - 1); v_used[sizeof(v_used) - 1] = 0;
     }
 
-    pts = v_now_us();
+    pts = v_now_us() + v_pts_lead_us();
     /* NOTE: the input is ANNEX-B, not AVCC. alt111_video_submit() converts on enqueue
      * (inserting 4-byte start codes) and prepends the parameter sets, so there are no NAL
      * lengths here. The conversion to AVCC (4-byte BE length) happens on push below. */
