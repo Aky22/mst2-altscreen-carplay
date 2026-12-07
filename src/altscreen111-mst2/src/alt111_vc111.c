@@ -397,9 +397,56 @@ static void v_teardown(void)
     v_state = 0;
 }
 
+/* ---- coded picture size, from the stream's own SPS ------------------------ */
+/* THIS PROJECT. The decoder is told the picture size twice: in the input URL
+ * (video.width/height, from the configuration file -- 1024x384) and in the subtype-2
+ * descriptor. With a scaled stream (mibr-carplay111-scale) the phone encodes a smaller
+ * picture: 80% garbled while both said 1024x384, and went black once only the descriptor
+ * was changed (816x304 vs 1024x384 in the URL). The SPS says exactly what the phone
+ * encodes, so both now take its coded size (macroblocks x 16; the crop to the visible
+ * size is in the SPS too and the decoder applies it). Native stream: 1024x384, as before. */
+#include "alt111_sps.h"
+
+/* The coded size from an avcC (as built by v_build_avcc / the splash), else from the
+ * last SPS seen in the stream. 0 = ok. */
+static int v_cfg_coded_size(const uint8_t *cfg, size_t cfg_n, unsigned *w, unsigned *h)
+{
+    if (cfg && cfg_n > 8 && cfg[0] == 1) {
+        size_t l = ((size_t)cfg[6] << 8) | cfg[7];
+        if (8 + l <= cfg_n && v_sps_coded_size(cfg + 8, l, w, h) == 0) return 0;
+    }
+    if (v_sps_n && v_sps_coded_size(v_sps, v_sps_n, w, h) == 0) return 0;
+    return -1;
+}
+
+/* src with video.width / video.height set to w x h (added if missing). */
+static void v_url_sized(const char *src, unsigned w, unsigned h, char *out, size_t outn)
+{
+    char tmp[512];
+    const char *keys[2] = { "video.width=", "video.height=" };
+    unsigned vals[2];
+    int i;
+    vals[0] = w; vals[1] = h;
+    snprintf(out, outn, "%s", src);
+    for (i = 0; i < 2; ++i) {
+        char *q = strstr(out, keys[i]);
+        if (q) {
+            char *e = q + strlen(keys[i]);
+            while (*e >= '0' && *e <= '9') ++e;
+            snprintf(tmp, sizeof(tmp), "%s", e);
+            snprintf(q, outn - (size_t)(q - out), "%s%u%s", keys[i], vals[i], tmp);
+        } else {
+            size_t L = strlen(out);
+            snprintf(out + L, outn - L, "%s%s%u", strchr(out, '?') ? "&" : "?", keys[i], vals[i]);
+        }
+    }
+}
+
 static int v_setup(const char *out_url, const uint8_t *cfg, size_t cfg_n)
 {
     int oid, tries;
+    unsigned cw = 0, ch = 0;
+    int have_size = v_cfg_coded_size(cfg, cfg_n, &cw, &ch) == 0;
     v_conn = mmr_connect(NULL);
     if (!v_conn) { v_log("ERROR mmr_connect"); return -1; }
     v_ctx = mmr_context_create(v_conn, "cpvc111", 0, 0777);
@@ -410,6 +457,12 @@ static int v_setup(const char *out_url, const uint8_t *cfg, size_t cfg_n)
     if (oid < 0) { v_log("ERROR output_attach url=%s", out_url); return -1; }
     v_oid = oid; v_hidden = 0;
     { const char *in = v_inurl[0] ? v_inurl : V_IN;
+      char sized[512];
+      if (have_size) {
+          v_url_sized(in, cw, ch, sized, sizeof(sized));
+          in = sized;
+          v_log("stream coded size %ux%u (from its SPS)", cw, ch);
+      }
       if (mmr_input_attach(v_ctx, in, "track") < 0) { v_log("ERROR input_attach in=%s", in); return -1; }
       v_log("input: %s", in); }
     { strm_dict_t *d = strm_dict_new();
@@ -445,6 +498,7 @@ static int v_setup(const char *out_url, const uint8_t *cfg, size_t cfg_n)
             unsigned sw, sh;
             if (alt111_scaled_size(&sw, &sh)) { w = (sw + 15u) & ~15u; h = (sh + 15u) & ~15u; }
         }
+        if (have_size) { w = cw; h = ch; }     /* what the phone actually encodes */
 
         memset(m, 0, 24);
         *(uint32_t *)(m + 0x10) = 5; *(uint32_t *)(m + 0x14) = 4;

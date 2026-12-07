@@ -1318,3 +1318,21 @@ With `mibr-carplay111-scale` = 80 (808x300) the cockpit picture was garbled. The
 descriptor still said 1024x384 -- which is 1010x376 rounded up to whole 16-pixel
 macroblocks, the only reason the full-size stream decoded. A scaled stream now gets its
 own size rounded the same way (816x304 for 80%).
+
+### Scaled stream black: the input URL still said 1024x384 (7 Dec 2026)
+
+With the cockpit helper working, `mibr-carplay111-scale` at 50 and at 80 gave a black
+cockpit. The picture size reaches the decoder twice: in the input URL
+(`video.width/height` from the configuration file, 1024x384) and in the subtype-2
+descriptor. The previous build changed only the descriptor (816x304 for 80%), so the two
+disagreed; before that, both said 1024x384 for an 808x300 stream and the picture was
+garbled.
+
+Both now take the **coded size from the stream's own SPS** (macroblocks x 16; the crop to
+the visible size is in the SPS and the decoder applies it), logged as
+`stream coded size WxH (from its SPS)` in `cpvc_111.log`. A native stream gives 1024x384,
+the same as before. Parser: `include/alt111_sps.h`, host test `tools/test-sps-size.c`.
+
+Unrelated to the missing pixel: that is the *output window* (`dstw=1023`), one column of
+the stock map left visible so composition and capture keep running
+([ARCHITECTURE.md](ARCHITECTURE.md)). It does not depend on the stream's size.
