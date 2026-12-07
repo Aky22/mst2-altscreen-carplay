@@ -91,21 +91,13 @@ static int pid_alive(int pid)
     return kill(pid, 0) == 0 || errno != ESRCH;
 }
 
-/* Another cpvc111d, checked by executable: a recorded pid may since belong to anything. */
+/* Another helper running: its pid still exists and its heartbeat is fresh. (This unit has
+ * no /proc/<pid>/exefile, so the executable cannot be read cheaply; the heartbeat is
+ * proof enough, since only a helper writes it.) */
 static int other_helper(int pid)
 {
-    char path[48], exe[256];
-    int fd;
-    ssize_t n;
     if (pid <= 0 || pid == (int)getpid() || !pid_alive(pid)) return 0;
-    snprintf(path, sizeof(path), "/proc/%d/exefile", pid);
-    fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
-    n = read(fd, exe, sizeof(exe) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    exe[n] = '\0';
-    return strstr(exe, "cpvc111d") != NULL;
+    return now_ms() - ck->cons_hb_ms < 3000u;
 }
 
 /* Once a second, on a thread of its own: the work that may be slow (the dpy-6 dump read
@@ -119,6 +111,19 @@ static void *status_thread(void *arg)
     int said = 0;
     (void)arg;
     for (;;) {
+        /* One helper only. SAL clears our pid when it gave up on us (silent for 30 s);
+         * another helper writes its own when it takes over. Ours again, or exit. */
+        {
+            int32_t owner = ck->cons_pid;
+            if (owner == 0) {
+                ck->cons_pid = (int32_t)getpid();
+                vc111_event("pid %d: SAL had given up on us; carrying on", (int)getpid());
+            } else if (owner != (int32_t)getpid()) {
+                vc111_event("pid %d: helper pid %d has taken over; exiting",
+                            (int)getpid(), (int)owner);
+                _exit(0);
+            }
+        }
         sink_idle_tick();
         ck->sink_state = sink_state();
         ck->gate = sink_map_gate_code();

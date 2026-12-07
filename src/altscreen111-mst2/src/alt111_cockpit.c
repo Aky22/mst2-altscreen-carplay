@@ -31,6 +31,8 @@
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <devctl.h>
+#include <sys/procfs.h>
 
 #include "alt111_cockpit_ipc.h"
 
@@ -78,24 +80,39 @@ static uint32_t ck_now_ms(void)
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L));
 }
 
-/* Is pid a running cpvc111d? Checked by its executable, not only by existence: a pid the
- * kernel has since given to some other process must never be adopted -- or killed. If
- * /proc cannot tell, the answer is no. */
-static int ck_pid_alive(int pid)
+static int ck_pid_exists(int pid)
 {
-    char path[48], exe[256];
-    int fd;
-    ssize_t n;
     if (pid <= 0) return 0;
-    if (kill(pid, 0) != 0 && errno == ESRCH) return 0;
-    snprintf(path, sizeof(path), "/proc/%d/exefile", pid);
+    return kill(pid, 0) == 0 || errno != ESRCH;
+}
+
+/* Is pid a cpvc111d? Asked only before killing it: a pid the kernel has since given to
+ * some other process must never be killed. The executable's name comes from
+ * /proc/<pid>/as the way pidin gets it -- this unit has no /proc/<pid>/exefile, which is
+ * what the first version read, so it never recognised its own helper. If the name
+ * cannot be read, the answer is no. */
+static int ck_pid_is_helper(int pid)
+{
+    struct { procfs_debuginfo info; char buf[256]; } name;
+    char path[48];
+    int fd, rc;
+    if (!ck_pid_exists(pid)) return 0;
+    snprintf(path, sizeof(path), "/proc/%d/as", pid);
     fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
-    n = read(fd, exe, sizeof(exe) - 1);
+    memset(&name, 0, sizeof(name));
+    rc = devctl(fd, DCMD_PROC_MAPDEBUG_BASE, &name, sizeof(name), 0);
     close(fd);
-    if (n <= 0) return 0;
-    exe[n] = '\0';
-    return strstr(exe, "cpvc111d") != NULL;
+    if (rc != EOK) return 0;
+    name.buf[sizeof(name.buf) - 1] = '\0';
+    return strstr(name.info.path, "cpvc111d") != NULL;
+}
+
+/* Alive = its heartbeat is fresh. Only the helper writes that field, so a fresh one
+ * proves a helper is running; the pid only has to still exist. */
+static int ck_helper_fresh(uint32_t now)
+{
+    return ck->cons_pid > 0 && now - ck->cons_hb_ms < 5000u && ck_pid_exists(ck->cons_pid);
 }
 
 /* Create or adopt the shared memory. A layout from another build is reset -- and a
@@ -113,7 +130,7 @@ static int ck_attach(void)
             void *o = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
             if (o != MAP_FAILED) {
                 const struct ck_shm *os = (const struct ck_shm *)o;
-                if (os->magic == CK_MAGIC && ck_pid_alive(os->cons_pid)) {
+                if (os->magic == CK_MAGIC && ck_pid_is_helper(os->cons_pid)) {
                     vc111_event("cockpit: killing helper pid %d (shared memory of another build)",
                                 (int)os->cons_pid);
                     (void)kill(os->cons_pid, SIGKILL);
@@ -132,7 +149,7 @@ static int ck_attach(void)
     ck = (struct ck_shm *)m;
 
     if (ck->magic != CK_MAGIC || ck->version != CK_VERSION || ck->size != sizeof(struct ck_shm)) {
-        if (ck->magic == CK_MAGIC && ck_pid_alive(ck->cons_pid)) {
+        if (ck->magic == CK_MAGIC && ck_pid_is_helper(ck->cons_pid)) {
             vc111_event("cockpit: killing helper pid %d (layout version %u, want %u)",
                         (int)ck->cons_pid, ck->version, CK_VERSION);
             (void)kill(ck->cons_pid, SIGKILL);
@@ -150,7 +167,7 @@ static int ck_attach(void)
         ck->magic = CK_MAGIC;
         vc111_event("cockpit: shared memory %s initialised (%u KB ring)",
                     CK_SHM_NAME, CK_RING / 1024u);
-    } else if (ck_pid_alive(ck->cons_pid)) {
+    } else if (ck_helper_fresh(ck_now_ms())) {
         /* SAL restarted while the helper kept running: carry on with it. */
         vc111_event("cockpit: helper pid %d still running from before; adopting it",
                     (int)ck->cons_pid);
@@ -294,7 +311,7 @@ static int ck_maintain(void)
     }
 
     pid = ck->cons_pid;
-    if (ck_pid_alive(pid)) {
+    if (ck_pid_exists(pid)) {
         uint32_t quiet = now - ck->cons_hb_ms;
         if (quiet < 5000u) {
             /* Ten healthy minutes earn the start budget back: a drive is long, and five
@@ -310,9 +327,14 @@ static int ck_maintain(void)
         ck_healthy_since_ms = 0;
         ck_alive_cached = 0;
         if (quiet >= 30000u) {
-            vc111_event("cockpit: helper pid %d silent for %u s -> killing it", pid, quiet / 1000u);
-            (void)kill(pid, SIGKILL);
-            ck->cons_pid = 0;
+            if (ck_pid_is_helper(pid)) {
+                vc111_event("cockpit: helper pid %d silent for %u s -> killing it", pid, quiet / 1000u);
+                (void)kill(pid, SIGKILL);
+            } else {
+                vc111_event("cockpit: pid %d silent for %u s and not recognisable as the "
+                            "helper -> forgetting it, not killing it", pid, quiet / 1000u);
+            }
+            ck->cons_pid = 0;                  /* a helper that wakes up again exits */
         }
         return 0;
     }
