@@ -68,7 +68,7 @@ echo '== crash dumps'
 ls -l /var/dumps /tsd/var/dumps /tmp/*.core /var/log 2>/dev/null | tail -20
 echo '== HMI jar and cluster config'
 ls -l /tsd/hmi/HMI/jar/NavActiveIgnore.jar; ls -l /tsd/var/cpvc/ 2>/dev/null
-for f in /tmp/cpvc_pts-lead-ms /tsd/var/cpvc/pts-lead-ms /tsd/var/cpvc/mibr-carplay111-scale; do [ -f \$f ] && echo \$f = \`cat \$f\`; done
+for f in /tmp/cpvc_pts-lead-ms /tsd/var/cpvc/pts-lead-ms /tsd/var/cpvc/mibr-carplay111-scale /tsd/var/cpvc/blackbox-sal /tsd/var/cpvc/blackbox-helper; do [ -f \$f ] && echo \$f = \`cat \$f\`; done
 echo '== /tmp and /dev/shmem files of ours'
 ls -l /tmp/altscreen111.log /tmp/cpvc_111.log /tmp/mibr-* /dev/shmem/ 2>/dev/null
 echo '== system log, filtered'
@@ -97,7 +97,7 @@ ls -l \$D") || { echo "$STAGE_OUT"; echo "ABORT: bundling on the unit failed"; e
     cat "$OUT/state.txt" 2>/dev/null
     echo
     echo "== SAL restarts (LOAD = one SAL start), core-lock STUCK/SLOW, receiver stalls, teardowns"
-    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|RX |SOCKETS|IFSTATS|io pid|decoder|keyframe|frame queue reset|session torn|SINK DISABLED|tearing|heartbeat|cockpit:|cpvc111d:' \
+    grep -n -i -E 'LOAD libaltscreen|STUCK|SLOW |lockstat|RUNNING:|RX |SOCKETS|IFSTATS|io pid|decoder|keyframe|frame queue reset|session torn|SINK DISABLED|tearing|heartbeat|cockpit:|cpvc111d:|black box' \
         "$OUT/altscreen111.log" "$OUT/cpvc_111.log" "$OUT/events.log" 2>/dev/null | tail -40 || true
     # USB link health: the NCM driver logs a broken transfer header as "NTH16 mismatch";
     # bursts of these came before every link stall seen so far.

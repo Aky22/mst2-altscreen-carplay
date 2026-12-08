@@ -1419,5 +1419,21 @@ only the last SAL start (11:22:40); earlier sessions are known from `events.log`
 - **Drop 11:34:41 was end of drive.** The car was parked (2 cm/s). Someone touched the head
   unit and left the CarPlay canvas (`Take Screen: Carplay canvas was left`), then the phone
   sent `[AirPlay] Teardown` at 11:34:39.
+- **Unexplained full unit reset at about 11:22:15.** The user did not restart it, and the
+  ignition was most likely on (in traffic). 10:10-10:13 were the deploy's restarts and
+  10:25:56 the GEM "cockpit ON" button (which logs a line first); there is no GEM line before
+  11:22:40. SAL came back with pid 536648, the same pid as at the 11:13:35 boot. Last
+  activity before it: a 4.7 s stream-111 stall at 11:15:51 (the phone sent nothing), and the
+  last line in any log at 11:16:37. The hook logs only while there is CarPlay traffic, so
+  this cannot tell an idle unit from a hung one, and slog and the hook log were lost with
+  the reset. An earlier drive with our threads one step below SAL froze SAL and the unit
+  rebooted a minute later, so a starved or hung system can end in a reset.
+  Added: a **black box** (`/tsd/var/cpvc/blackbox-sal` and `blackbox-helper`, one 192-byte
+  record each, overwritten every 10 s from the event-writer thread: wall time, uptime, pid,
+  CPU %, state). The next SAL start logs both as `black box: ...`, with how many seconds
+  before the boot each one was last written. Also a **CPU guard** in the helper: it runs at
+  SAL's priority, so a busy loop there would starve everything below it until the 180 s
+  application watchdog resets the unit. It exits after 10 s running at 85 % of a CPU or more,
+  and logs a per-minute CPU baseline while video flows.
 - **Stream-111 RX stalls without a drop:** 10:21:27, 10:24:06 and 11:15:53, each about 4.5-4.9 s
   with 0 bytes in the socket (the phone sent nothing), and the session survived.

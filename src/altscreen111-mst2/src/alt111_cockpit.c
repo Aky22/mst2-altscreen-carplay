@@ -35,6 +35,7 @@
 #include <sys/procfs.h>
 
 #include "alt111_cockpit_ipc.h"
+#include "alt111_blackbox.h"
 
 #ifndef MIBR_PERSIST_DIR
 #define MIBR_PERSIST_DIR "/tsd/var/cpvc/"
@@ -442,4 +443,45 @@ const char *vc111_map_gate(void)
     if (mode == CK_INPROC) return sink_gate_text(sink_map_gate_code());
     if (mode != CK_HELPER_MODE || !ck_alive_cached) return sink_gate_text(-1);
     return sink_gate_text(ck->gate);
+}
+
+/* ---- black box (alt111_blackbox.h) ---------------------------------------------------- */
+
+const char *alt111_bb_path(void) { return BB_SAL; }
+
+/* SAL's record: its CPU use and what it knows of the helper */
+void alt111_bb_state(char *buf, size_t n)
+{
+    static struct bb_cpu cpu;
+    int pct = bb_cpu_pct(&cpu);
+    if (ck)
+        snprintf(buf, n, "sal cpu=%d%% mode=%d helper=%d hb_age=%lums sink=%d gate=%d drops=%lu",
+                 pct, (int)ck_mode, (int)ck->cons_pid,
+                 (unsigned long)(ck_now_ms() - ck->cons_hb_ms), (int)ck->sink_state,
+                 (int)ck->gate, ck_dropped);
+    else
+        snprintf(buf, n, "sal cpu=%d%% mode=%d", pct, (int)ck_mode);
+}
+
+/* Once per SAL start: what the last records say. A record from before this boot with a
+ * small gap means both were running normally until the unit reset; a gap of minutes means
+ * they had stopped writing (hung, or the unit was idle) long before. */
+static void bb_report(const char *path, const char *who)
+{
+    char rec[BB_REC + 1];
+    long wall, now = (long)time(NULL), boot = now - (long)bb_uptime_s();
+    if (!bb_get(path, rec, sizeof(rec))) return;
+    wall = bb_wall(rec);
+    if (wall && wall < boot)
+        vc111_event("black box: %s, last record %ld s before this boot (boot at %ld): %s",
+                    who, boot - wall, boot, rec);
+    else
+        vc111_event("black box: %s, last record %ld s before this SAL start, same boot: %s",
+                    who, wall ? now - wall : -1L, rec);
+}
+
+void alt111_bb_begin(void)
+{
+    bb_report(BB_SAL, "SAL");
+    bb_report(BB_HELPER, "helper");
 }

@@ -35,6 +35,7 @@
 #include <pthread.h>
 #include <sys/neutrino.h>
 #include <sys/dispatch.h>
+#include "alt111_blackbox.h"
 
 #ifndef SETIOV
 #define SETIOV(_i,_a,_l) ((void)((_i)->iov_base=(void*)(_a),(_i)->iov_len=(_l)))
@@ -215,6 +216,10 @@ static void v_log(const char *fmt, ...)
 pthread_attr_t *alt111_low_attr(void);   /* libaltscreen111_gen2.c */
 int alt111_in_sal(void);                 /* libaltscreen111_gen2.c */
 int alt111_scaled_size(unsigned *w, unsigned *h);   /* libaltscreen111_gen2.c */
+/* black box (alt111_blackbox.h): SAL's side in alt111_cockpit.c, the helper's in cpvc111d.c */
+void alt111_bb_begin(void);                      /* once, on the writer thread */
+const char *alt111_bb_path(void);
+void alt111_bb_state(char *buf, size_t n);
 #define EV_SLOTS 64
 static char ev_ring[EV_SLOTS][512];
 static unsigned ev_head, ev_count;
@@ -223,16 +228,26 @@ static pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ev_cv = PTHREAD_COND_INITIALIZER;
 static pthread_once_t ev_once = PTHREAD_ONCE_INIT;
 static int ev_thread_ok;
+static int ev_cv_mono;          /* 1: ev_cv waits on CLOCK_MONOTONIC */
 
 static void *ev_writer(void *arg)
 {
     static char batch[EV_SLOTS][512];
+    unsigned long bb_at = 0;
     (void)arg;
+    alt111_bb_begin();
     for (;;) {
         unsigned n = 0, i;
         unsigned long dropped;
         pthread_mutex_lock(&ev_lock);
-        while (!ev_count && !ev_dropped) pthread_cond_wait(&ev_cv, &ev_lock);
+        while (!ev_count && !ev_dropped) {
+            struct timespec until;
+            /* the clock ev_cv was set up on (ev_start); a deadline on the other one would
+             * be hours in the past and turn this into a busy loop */
+            clock_gettime(ev_cv_mono ? CLOCK_MONOTONIC : CLOCK_REALTIME, &until);
+            until.tv_sec += BB_PERIOD_S;
+            if (pthread_cond_timedwait(&ev_cv, &ev_lock, &until) == ETIMEDOUT) break;
+        }
         while (ev_count) {
             memcpy(batch[n++], ev_ring[ev_head], sizeof(batch[0]));
             ev_head = (ev_head + 1) % EV_SLOTS;
@@ -247,6 +262,13 @@ static void *ev_writer(void *arg)
                      (long)time(NULL), dropped);
             v_append(V_EVENTS, line, V_EVENTS_CAP);
         }
+        if (bb_uptime_s() - bb_at >= BB_PERIOD_S) {
+            char st[BB_REC];
+            bb_at = bb_uptime_s();
+            st[0] = '\0';
+            alt111_bb_state(st, sizeof(st));
+            bb_put(alt111_bb_path(), st);
+        }
     }
     return NULL;
 }
@@ -254,6 +276,15 @@ static void *ev_writer(void *arg)
 static void ev_start(void)
 {
     pthread_t t;
+    pthread_condattr_t ca;
+    /* The writer also wakes every BB_PERIOD_S for the black box; on the monotonic clock so
+     * a wall-clock step cannot stretch that wait. Nothing has used ev_cv yet (pthread_once). */
+    if (pthread_condattr_init(&ca) == 0) {
+        if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&ev_cv, &ca) == 0)
+            ev_cv_mono = 1;
+        pthread_condattr_destroy(&ca);
+    }
     if (pthread_create(&t, alt111_low_attr(), ev_writer, NULL) == 0) {
         pthread_detach(t);
         ev_thread_ok = 1;

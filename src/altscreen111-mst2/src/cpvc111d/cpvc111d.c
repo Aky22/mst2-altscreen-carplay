@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 
 #include "alt111_cockpit_ipc.h"
+#include "alt111_blackbox.h"
 
 /* the sink (alt111_vc111.c) */
 void sink_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
@@ -147,6 +148,66 @@ static void *status_thread(void *arg)
     return NULL;
 }
 
+/* ---- black box (alt111_blackbox.h) ---------------------------------------------------- */
+
+void alt111_bb_begin(void) { }          /* SAL reports both records at its start */
+const char *alt111_bb_path(void) { return BB_HELPER; }
+
+void alt111_bb_state(char *buf, size_t n)
+{
+    static struct bb_cpu cpu;
+    snprintf(buf, n, "helper cpu=%d%% fed=%lu sink=%d gate=%d sal=%d sal_alive=%d",
+             bb_cpu_pct(&cpu), fed, (int)ck->sink_state, (int)ck->gate,
+             (int)ck->prod_pid, pid_alive(ck->prod_pid));
+}
+
+/* CPU guard. We run at SAL's priority, so a busy loop of ours would take the CPU from
+ * everything below it -- HMI, navigation -- and the 180 s application watchdog resets the
+ * whole unit. Our real work (decode, composition) happens in mm-renderer and screen, so
+ * this process should need little CPU. If it uses GUARD_PCT of a CPU for GUARD_S seconds
+ * running, log it and exit: a frozen cockpit is better than a reset unit, and SAL starts
+ * a fresh helper within its spawn limits. A thread of its own, so a blocked Screen call on
+ * the status thread cannot stop it; same priority, so round-robin gives it its turn. */
+#define GUARD_PCT 85
+#define GUARD_S   10
+
+static void *cpu_guard(void *arg)
+{
+    struct bb_cpu c;
+    int hot = 0, worst = 0, sum = 0, n = 0;
+    unsigned long fed_at_minute = 0;
+    (void)arg;
+    memset(&c, 0, sizeof(c));
+    (void)bb_cpu_pct(&c);
+    for (;;) {
+        int pct;
+        sleep(1);
+        pct = bb_cpu_pct(&c);
+        if (pct < 0) continue;
+        if (pct > worst) worst = pct;
+        sum += pct; ++n;
+        hot = pct >= GUARD_PCT ? hot + 1 : 0;
+        if (hot >= GUARD_S) {
+            char st[BB_REC];
+            snprintf(st, sizeof(st), "helper EXITED by CPU guard: %d%% for %d s, fed=%lu",
+                     pct, hot, fed);
+            bb_put(BB_HELPER, st);
+            vc111_event("CPU guard: %d%% of a CPU for %d s running; exiting so the rest of "
+                        "the unit keeps its CPU", pct, hot);
+            sleep(2);                    /* let the event writer put that line on flash */
+            _exit(5);
+        }
+        if (n >= 60) {                   /* a baseline, while there is video */
+            if (fed != fed_at_minute)
+                vc111_event("cpu: %d%% average, %d%% worst second over the last minute",
+                            sum / n, worst);
+            fed_at_minute = fed;
+            worst = sum = n = 0;
+        }
+    }
+    return NULL;
+}
+
 int main(void)
 {
     struct sched_param sp;
@@ -191,6 +252,8 @@ int main(void)
                 sp.sched_priority, (int)ck->prod_pid);
     if (pthread_create(&st, NULL, status_thread, NULL) == 0) pthread_detach(st);
     else vc111_event("status thread could not start");
+    if (pthread_create(&st, NULL, cpu_guard, NULL) == 0) pthread_detach(st);
+    else vc111_event("CPU guard thread could not start");
 
     for (;;) {
         struct timespec until;
