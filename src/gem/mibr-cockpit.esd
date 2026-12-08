@@ -1,0 +1,57 @@
+###########################################################################################
+#
+# Custom Green Engineering Menu screen: CarPlay on the Virtual Cockpit
+# Project:      mst2-altscreen-carplay
+# Disclaimer:   THIS SCREEN WILL VOID YOUR WARRANTY
+#
+# Installed by tools/install-gem-menu.sh into /tsd/etc/persistence/esd/, the directory the
+# HMI reads GEM screens from (runHMI.sh: -Dde.audi.gem.path.esdfiles). Same syntax as the
+# MIB STD2 PQ/ZR Toolbox screens.
+#
+###########################################################################################
+#
+# Main -> CarPlay cockpit
+#
+###########################################################################################
+screen CarPlay_cockpit Main
+
+keyValue
+    value   String sys 0x00000000 0
+    label   "CarPlay map on the Virtual Cockpit (Type-111 alt screen)"
+    poll    0
+
+keyValue
+    value   String sys 0x00000000 0
+    label   ""
+    poll    0
+
+keyValue
+    value   String sys 0x00000000 0
+    label   "--- Switch it off or on for good (the unit restarts) ---"
+    poll    0
+
+script
+    value   sys 1 0x0100 "/tsd/etc/persistence/esd/scripts/mibr-cockpit-off.sh"
+    label   "Cockpit OFF: stock CarPlay, no alt screen (restarts the unit)"
+
+script
+    value   sys 1 0x0100 "/tsd/etc/persistence/esd/scripts/mibr-cockpit-on.sh"
+    label   "Cockpit ON: CarPlay map on the cockpit (restarts the unit)"
+
+keyValue
+    value   String sys 0x00000000 0
+    label   ""
+    poll    0
+
+keyValue
+    value   String sys 0x00000000 0
+    label   "--- Only until the next restart, no restart needed ---"
+    poll    0
+
+script
+    value   sys 1 0x0100 "/tsd/etc/persistence/esd/scripts/mibr-cockpit-hide.sh"
+    label   "Hide the cockpit picture now (the phone still sends it)"
+
+script
+    value   sys 1 0x0100 "/tsd/etc/persistence/esd/scripts/mibr-cockpit-show.sh"
+    label   "Show the cockpit picture again"

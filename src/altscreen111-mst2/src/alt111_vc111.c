@@ -35,6 +35,7 @@
 #include <pthread.h>
 #include <sys/neutrino.h>
 #include <sys/dispatch.h>
+#include "alt111_blackbox.h"
 
 #ifndef SETIOV
 #define SETIOV(_i,_a,_l) ((void)((_i)->iov_base=(void*)(_a),(_i)->iov_len=(_l)))
@@ -182,9 +183,13 @@ static void v_append(const char *path, const char *line, long cap)
     fclose(f);
 }
 
+/* THIS PROJECT: "" inside SAL, "cpvc111d: " in the cockpit helper process, so the
+ * shared logs say which process wrote a line. */
+const char *alt111_log_tag = "";
+
 static void v_vformat(char *buf, size_t n, const char *fmt, va_list ap)
 {
-    int k = snprintf(buf, n, "%ld ", (long)time(NULL));
+    int k = snprintf(buf, n, "%ld %s", (long)time(NULL), alt111_log_tag);
     if (k < 0 || (size_t)k >= n) { buf[0] = '\0'; return; }
     k += vsnprintf(buf + k, n - (size_t)k, fmt, ap);
     if (k < 0) { buf[0] = '\0'; return; }
@@ -201,6 +206,109 @@ static void v_log(const char *fmt, ...)
     if (line[0]) v_append(V_LOG, line, 0);
 }
 
+/* THIS PROJECT: events.log is on the system flash (/tsd), and every event used to be a
+ * stat + fopen + append + fclose there, on whichever thread logged it -- the decoder
+ * thread, the output worker, the stream receiver. A slow flash write then stalled the
+ * video path. Now the calling thread only copies the line into a ring in memory; one
+ * writer thread of its own, below SAL's priority like all of ours, appends it to flash.
+ * The /tmp copy (RAM) is still written directly. If the ring is full the line is dropped
+ * and counted, never waited for. */
+pthread_attr_t *alt111_low_attr(void);   /* libaltscreen111_gen2.c */
+int alt111_in_sal(void);                 /* libaltscreen111_gen2.c */
+int alt111_scaled_size(unsigned *w, unsigned *h);   /* libaltscreen111_gen2.c */
+/* black box (alt111_blackbox.h): SAL's side in alt111_cockpit.c, the helper's in cpvc111d.c */
+void alt111_bb_begin(void);                      /* once, on the writer thread */
+const char *alt111_bb_path(void);
+void alt111_bb_state(char *buf, size_t n);
+#define EV_SLOTS 64
+static char ev_ring[EV_SLOTS][512];
+static unsigned ev_head, ev_count;
+static unsigned long ev_dropped;
+static pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ev_cv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t ev_once = PTHREAD_ONCE_INIT;
+static int ev_thread_ok;
+static int ev_cv_mono;          /* 1: ev_cv waits on CLOCK_MONOTONIC */
+
+static void *ev_writer(void *arg)
+{
+    static char batch[EV_SLOTS][512];
+    unsigned long bb_at = 0;
+    (void)arg;
+    alt111_bb_begin();
+    for (;;) {
+        unsigned n = 0, i;
+        unsigned long dropped;
+        pthread_mutex_lock(&ev_lock);
+        while (!ev_count && !ev_dropped) {
+            struct timespec until;
+            /* the clock ev_cv was set up on (ev_start); a deadline on the other one would
+             * be hours in the past and turn this into a busy loop */
+            clock_gettime(ev_cv_mono ? CLOCK_MONOTONIC : CLOCK_REALTIME, &until);
+            until.tv_sec += BB_PERIOD_S;
+            if (pthread_cond_timedwait(&ev_cv, &ev_lock, &until) == ETIMEDOUT) break;
+        }
+        while (ev_count) {
+            memcpy(batch[n++], ev_ring[ev_head], sizeof(batch[0]));
+            ev_head = (ev_head + 1) % EV_SLOTS;
+            --ev_count;
+        }
+        dropped = ev_dropped; ev_dropped = 0;
+        pthread_mutex_unlock(&ev_lock);
+        for (i = 0; i < n; ++i) v_append(V_EVENTS, batch[i], V_EVENTS_CAP);
+        if (dropped) {
+            char line[96];
+            snprintf(line, sizeof(line), "%ld event writer: %lu lines dropped (ring full)\n",
+                     (long)time(NULL), dropped);
+            v_append(V_EVENTS, line, V_EVENTS_CAP);
+        }
+        if (bb_uptime_s() - bb_at >= BB_PERIOD_S) {
+            char st[BB_REC];
+            bb_at = bb_uptime_s();
+            st[0] = '\0';
+            alt111_bb_state(st, sizeof(st));
+            bb_put(alt111_bb_path(), st);
+        }
+    }
+    return NULL;
+}
+
+static void ev_start(void)
+{
+    pthread_t t;
+    pthread_condattr_t ca;
+    /* The writer also wakes every BB_PERIOD_S for the black box; on the monotonic clock so
+     * a wall-clock step cannot stretch that wait. Nothing has used ev_cv yet (pthread_once). */
+    if (pthread_condattr_init(&ca) == 0) {
+        if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&ev_cv, &ca) == 0)
+            ev_cv_mono = 1;
+        pthread_condattr_destroy(&ca);
+    }
+    if (pthread_create(&t, alt111_low_attr(), ev_writer, NULL) == 0) {
+        pthread_detach(t);
+        ev_thread_ok = 1;
+    }
+}
+
+static void v_event_line(const char *line)
+{
+    v_append(V_LOG, line, 0);
+    if (!alt111_in_sal()) { v_append(V_EVENTS, line, V_EVENTS_CAP); return; }  /* not SAL: no thread */
+    (void)pthread_once(&ev_once, ev_start);
+    if (!ev_thread_ok) { v_append(V_EVENTS, line, V_EVENTS_CAP); return; }  /* no thread: as before */
+    pthread_mutex_lock(&ev_lock);
+    if (ev_count < EV_SLOTS) {
+        unsigned tail = (ev_head + ev_count) % EV_SLOTS;
+        snprintf(ev_ring[tail], sizeof(ev_ring[0]), "%s", line);
+        ++ev_count;
+    } else {
+        ++ev_dropped;
+    }
+    pthread_cond_signal(&ev_cv);
+    pthread_mutex_unlock(&ev_lock);
+}
+
 /* Use for anything worth having after the car is switched off: every teardown, every
  * watchdog decision, the session coming and going, and the minute heartbeat. */
 static void v_event(const char *fmt, ...)
@@ -209,8 +317,18 @@ static void v_event(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt); v_vformat(line, sizeof(line), fmt, ap); va_end(ap);
     if (!line[0]) return;
-    v_append(V_LOG, line, 0);
-    v_append(V_EVENTS, line, V_EVENTS_CAP);
+    v_event_line(line);
+}
+
+/* The same, for gen2. Added to hunt SAL freezing and restarting: the library load (one
+ * per SAL start, with the pid) and the core-lock timings have to survive the ignition. */
+void vc111_event(const char *fmt, ...)
+{
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt); v_vformat(line, sizeof(line), fmt, ap); va_end(ap);
+    if (!line[0]) return;
+    v_event_line(line);
 }
 
 static uint64_t v_now_us(void)
@@ -310,9 +428,56 @@ static void v_teardown(void)
     v_state = 0;
 }
 
+/* ---- coded picture size, from the stream's own SPS ------------------------ */
+/* THIS PROJECT. The decoder is told the picture size twice: in the input URL
+ * (video.width/height, from the configuration file -- 1024x384) and in the subtype-2
+ * descriptor. With a scaled stream (mibr-carplay111-scale) the phone encodes a smaller
+ * picture: 80% garbled while both said 1024x384, and went black once only the descriptor
+ * was changed (816x304 vs 1024x384 in the URL). The SPS says exactly what the phone
+ * encodes, so both now take its coded size (macroblocks x 16; the crop to the visible
+ * size is in the SPS too and the decoder applies it). Native stream: 1024x384, as before. */
+#include "alt111_sps.h"
+
+/* The coded size from an avcC (as built by v_build_avcc / the splash), else from the
+ * last SPS seen in the stream. 0 = ok. */
+static int v_cfg_coded_size(const uint8_t *cfg, size_t cfg_n, unsigned *w, unsigned *h)
+{
+    if (cfg && cfg_n > 8 && cfg[0] == 1) {
+        size_t l = ((size_t)cfg[6] << 8) | cfg[7];
+        if (8 + l <= cfg_n && v_sps_coded_size(cfg + 8, l, w, h) == 0) return 0;
+    }
+    if (v_sps_n && v_sps_coded_size(v_sps, v_sps_n, w, h) == 0) return 0;
+    return -1;
+}
+
+/* src with video.width / video.height set to w x h (added if missing). */
+static void v_url_sized(const char *src, unsigned w, unsigned h, char *out, size_t outn)
+{
+    char tmp[512];
+    const char *keys[2] = { "video.width=", "video.height=" };
+    unsigned vals[2];
+    int i;
+    vals[0] = w; vals[1] = h;
+    snprintf(out, outn, "%s", src);
+    for (i = 0; i < 2; ++i) {
+        char *q = strstr(out, keys[i]);
+        if (q) {
+            char *e = q + strlen(keys[i]);
+            while (*e >= '0' && *e <= '9') ++e;
+            snprintf(tmp, sizeof(tmp), "%s", e);
+            snprintf(q, outn - (size_t)(q - out), "%s%u%s", keys[i], vals[i], tmp);
+        } else {
+            size_t L = strlen(out);
+            snprintf(out + L, outn - L, "%s%s%u", strchr(out, '?') ? "&" : "?", keys[i], vals[i]);
+        }
+    }
+}
+
 static int v_setup(const char *out_url, const uint8_t *cfg, size_t cfg_n)
 {
     int oid, tries;
+    unsigned cw = 0, ch = 0;
+    int have_size = v_cfg_coded_size(cfg, cfg_n, &cw, &ch) == 0;
     v_conn = mmr_connect(NULL);
     if (!v_conn) { v_log("ERROR mmr_connect"); return -1; }
     v_ctx = mmr_context_create(v_conn, "cpvc111", 0, 0777);
@@ -323,6 +488,12 @@ static int v_setup(const char *out_url, const uint8_t *cfg, size_t cfg_n)
     if (oid < 0) { v_log("ERROR output_attach url=%s", out_url); return -1; }
     v_oid = oid; v_hidden = 0;
     { const char *in = v_inurl[0] ? v_inurl : V_IN;
+      char sized[512];
+      if (have_size) {
+          v_url_sized(in, cw, ch, sized, sizeof(sized));
+          in = sized;
+          v_log("stream coded size %ux%u (from its SPS)", cw, ch);
+      }
       if (mmr_input_attach(v_ctx, in, "track") < 0) { v_log("ERROR input_attach in=%s", in); return -1; }
       v_log("input: %s", in); }
     { strm_dict_t *d = strm_dict_new();
@@ -352,6 +523,13 @@ static int v_setup(const char *out_url, const uint8_t *cfg, size_t cfg_n)
         int rc, n;
         if ((q = strstr(v_inurl[0] ? v_inurl : V_IN, "video.width=")) != NULL)  w = (unsigned)atoi(q + 12);
         if ((q = strstr(v_inurl[0] ? v_inurl : V_IN, "video.height=")) != NULL) h = (unsigned)atoi(q + 13);
+        {   /* THIS PROJECT: a scaled stream (mibr-carplay111-scale). The URL's 1024x384 is
+             * 1010x376 rounded up to whole 16-pixel macroblocks; told that for an 808x300
+             * stream the decoder showed garbage. Use the declared size, rounded the same. */
+            unsigned sw, sh;
+            if (alt111_scaled_size(&sw, &sh)) { w = (sw + 15u) & ~15u; h = (sh + 15u) & ~15u; }
+        }
+        if (have_size) { w = cw; h = ch; }     /* what the phone actually encodes */
 
         memset(m, 0, 24);
         *(uint32_t *)(m + 0x10) = 5; *(uint32_t *)(m + 0x14) = 4;
@@ -549,6 +727,10 @@ static void v_ask_keyframe(void)
     if (k) fclose(k);
     v_kf_asked++;
 }
+
+/* THIS PROJECT: for the SAL side of the cockpit helper (alt111_cockpit.c). The marker
+ * file is the hand-over either way: gen2, in SAL, consumes it and sends forceKeyFrame. */
+void alt111_ask_keyframe(void) { v_ask_keyframe(); }
 
 /* read the composition counter from the dpy-6 dump, and whether capture is active */
 static unsigned long v_dpy_counter(int *capturing)
@@ -753,7 +935,7 @@ static void v_logship_kick(void)
     static int started;
     if (started) return;
     started = 1;
-    if (pthread_create(&th, NULL, v_ship_worker, NULL) != 0) {
+    if (pthread_create(&th, alt111_low_attr(), v_ship_worker, NULL) != 0) {
         started = 0;
         v_log("could not start the log shipper thread");
     }
@@ -779,6 +961,43 @@ static int v_secs(const char *a, const char *b, int dflt)
 
 static int v_nocap_s(void) { return v_secs(V_NOCAPSEC, V_NOCAPSEC_P, 60); }
 static int v_stall_s(void) { return v_secs(V_STALLSEC, V_STALLSEC_P, 4); }
+
+/* THIS PROJECT: how far ahead of "now" a frame's PTS is set, in ms (0..2000, default 0).
+ * The PTS is the push time; mm-renderer's screen writer compares it with its media clock
+ * after decoding and drops a frame that is late. On 7 Dec the cockpit context logged
+ * "VideoCard1:PostBuffer behind MediaClock by -200000..-250000 ... DROPPING FRAMES!" for
+ * every frame (1200 a minute) -- decoded and then thrown away. A lead larger than that
+ * latency should let them through; it also delays the picture by the lead minus the
+ * latency. /tmp/cpvc_pts-lead-ms (session) or /tsd/var/cpvc/pts-lead-ms; read every 5 s. */
+#define V_PTSLEAD   "/tmp/cpvc_pts-lead-ms"
+#define V_PTSLEAD_P V_DIR "pts-lead-ms"
+static uint64_t v_pts_lead_us(void)
+{
+    static time_t at;
+    static unsigned ms;
+    time_t now = time(NULL);
+    if (!at || now - at >= 5) {
+        const char *p = v_pick(V_PTSLEAD, V_PTSLEAD_P);
+        unsigned v = 0;
+        int first = !at;
+        at = now;
+        if (p) {
+            FILE *f = fopen(p, "r");
+            if (f) {
+                if (fscanf(f, "%u", &v) != 1 || v > 2000u) v = 0;
+                fclose(f);
+            }
+        }
+        /* Log the first reading even when it is 0: a drive analysed afterwards must be
+         * able to tell "no lead" from "lead not logged" (a /tmp lead file is lost at reboot). */
+        if (first)
+            v_event("PTS lead %u ms at stream start (%s)", v, p ? p : "no lead file");
+        else if (v != ms)
+            v_event("PTS lead %u ms (was %u)", v, ms);
+        ms = v;
+    }
+    return (uint64_t)ms * 1000u;
+}
 
 static void v_watchdog(void)
 {
@@ -946,20 +1165,59 @@ static void v_idle_action(const char *why)
  * session going away. Called from the teardown hook, so there is nothing to infer from
  * frame starvation -- which is what made leaving the CarPlay window on the radio look
  * like a disconnect. */
-void vc111_session_gone(void)
+/* May gen2 send the phone a map command meant for the cockpit (changeMapZoomLevel)?
+ * NULL = yes; otherwise a short reason, for gen2 to log. "On our picture" means our
+ * context is running, is not stepped aside, is showing the phone's stream rather than
+ * the splash, and DisplayManager is capturing the cockpit layer. The last one is the
+ * check the sink itself uses before taking over; FINDINGS notes the capture buffer can
+ * stay set after DisplayManager has stopped, which is acceptable for a gate on a
+ * command that changes nothing on our side. Read from the gen2 control thread without a
+ * lock: plain ints, and a stale answer only lets one harmless command through or holds
+ * one back. */
+/* THIS PROJECT: as a code, so the cockpit helper can publish it to SAL (CK_GATE_*). */
+int sink_map_gate_code(void)
+{
+    int capturing = -1;
+    if (v_state != 1) return 1;
+    if (v_hidden)     return 2;
+    if (v_splash_on)  return 3;
+    (void)v_dpy_counter(&capturing);
+    if (capturing != 1) return capturing == 0 ? 4 : 5;
+    return 0;
+}
+
+const char *sink_gate_text(int code)
+{
+    switch (code) {
+    case 0:  return NULL;
+    case 1:  return "cockpit sink not running";
+    case 2:  return "cockpit sink stepped aside";
+    case 3:  return "cockpit shows the splash, not the phone";
+    case 4:  return "DisplayManager is not capturing the cockpit";
+    case 5:  return "cockpit display dump unreadable";
+    default: return "cockpit helper not running";
+    }
+}
+
+int sink_state(void) { return v_state; }
+
+/* Configured and not switched off: what decides whether the stream is wanted at all. */
+int sink_configured(void)
+{
+    return !v_off() && v_pick(V_URLF, V_URLF_P) != NULL;
+}
+
+static void v_gone_now(void)
 {
     if (v_state != 1) return;
     v_idle_action("session torn down");
 }
 
-void vc111_idle_tick(void)
+static void v_idle_now(void)
 {
     char why[64];
     int secs;
-    /* Called once a second from the gen2 output thread, so it is where the shipper gets
-     * started -- before the early returns, since detailed logging is wanted whether or
-     * not we are currently on the cockpit. */
-    v_logship_kick();
+    /* Runs on the decoder thread now; the shipper is started from vc111_idle_tick(). */
     secs = v_idle_s();
     if (v_state != 1 || !v_last_feed) return;
     if ((long)(time(NULL) - v_last_feed) < (long)secs) return;
@@ -971,7 +1229,7 @@ void vc111_idle_tick(void)
   * need an external consumer on 127.0.0.1:19820 -- without one the data used to be
   * dropped before it ever got here. Cheap: the file is only stat'ed occasionally and the
   * result cached in between. */
-int vc111_wants_data(void)
+int sink_wants_data(void)
 {
     static unsigned tick;
     static int cached;
@@ -981,8 +1239,8 @@ int vc111_wants_data(void)
     return cached;
 }
 
-void vc111_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
-                const uint8_t *avcc_cfg, size_t cfg_len, unsigned idr)
+static void v_feed_now(const uint8_t *au, size_t n, unsigned nal_len_size,
+                       const uint8_t *avcc_cfg, size_t cfg_len, unsigned idr)
 {
     char url[768];
     const char *out;
@@ -1112,7 +1370,7 @@ void vc111_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
         strncpy(v_used, out, sizeof(v_used) - 1); v_used[sizeof(v_used) - 1] = 0;
     }
 
-    pts = v_now_us();
+    pts = v_now_us() + v_pts_lead_us();
     /* NOTE: the input is ANNEX-B, not AVCC. alt111_video_submit() converts on enqueue
      * (inserting 4-byte start codes) and prepends the parameter sets, so there are no NAL
      * lengths here. The conversion to AVCC (4-byte BE length) happens on push below. */
@@ -1160,3 +1418,246 @@ void vc111_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
         p = end;
     }
 }
+
+
+/* ---- the decoder runs on its own thread ----------------------------------- */
+/*
+ * THIS PROJECT. The push to mm-renderer can take up to 2 s (measured: "took 2001 ms",
+ * every push still succeeding -- the 300 ms TimerTimeout does not bind on this server),
+ * worst right after the stream (re)starts. It used to run on the gen2 output worker:
+ *
+ *   - under g2_core_lock, it held the receiver off the phone's socket; the phone's alt
+ *     stream stalled and the phone dropped the session (-6753);
+ *   - outside the lock, the output worker fell behind, gen2's 16-frame queue overflowed
+ *     in half a second, the consumer was reset and only re-attached ~50 s later -- a
+ *     cockpit that refreshed once a minute.
+ *
+ * So the decoder's pace must reach neither. vc111_feed() now only copies the frame into
+ * a small buffer of our own and returns; this thread does the pushing. If the decoder
+ * falls behind and the buffer fills, everything queued is dropped, a keyframe is asked
+ * for (answered in ~150 ms), and frames are discarded until it arrives -- H.264 cannot
+ * resume on a P-frame. The cockpit pauses for the length of the stall; the phone's stream
+ * and the session never see it.
+ *
+ * Everything that touches the mm-renderer context runs here: the feed, the idle check and
+ * the session-gone teardown. The latter two used to run on the output worker and on SAL's
+ * teardown thread, unsynchronised with the feed.
+ */
+/* ~3 s at 20 fps. The decoder push sometimes blocks for ~2 s right after a keyframe;
+ * with 12 slots (0.6 s at 20 fps) that overflowed, the queue was dropped, and the wait
+ * for the next keyframe started over -- one frame, then frozen again. With room for the
+ * hiccup it shows as a short lag that the decoder then catches up on. */
+#define VQ_SLOTS 64
+#define VQ_BYTES (8u * 1024u * 1024u)
+#define VQ_SLOW_MS 500u
+
+struct vq_item { uint8_t *p; size_t n; unsigned idr; };
+static struct vq_item vq[VQ_SLOTS];
+static unsigned vq_head, vq_count;
+static size_t vq_bytes;
+static uint8_t vq_cfg[4096];
+static size_t vq_cfg_len;
+static unsigned vq_nal;
+static int vq_need_idr, vq_gone, vq_started;
+static unsigned long vq_dropped, vq_drop_events;
+static pthread_mutex_t vq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vq_cv = PTHREAD_COND_INITIALIZER;
+
+static uint64_t vq_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Caller holds vq_lock. */
+static unsigned vq_clear_locked(void)
+{
+    unsigned k = vq_count;
+    while (vq_count) {
+        free(vq[vq_head].p);
+        vq[vq_head].p = NULL;
+        vq_head = (vq_head + 1) % VQ_SLOTS;
+        --vq_count;
+    }
+    vq_bytes = 0;
+    return k;
+}
+
+static void *vq_thread(void *arg)
+{
+    static uint8_t cfg[sizeof(vq_cfg)];
+    (void)arg;
+    for (;;) {
+        struct vq_item it;
+        size_t cfg_len;
+        unsigned nal;
+        int gone;
+        uint64_t t0, took;
+
+        pthread_mutex_lock(&vq_lock);
+        if (!vq_count && !vq_gone) {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec += 1;
+            (void)pthread_cond_timedwait(&vq_cv, &vq_lock, &until);
+        }
+        gone = vq_gone; vq_gone = 0;
+        if (!vq_count || gone) {
+            pthread_mutex_unlock(&vq_lock);
+            if (gone) v_gone_now();
+            else v_idle_now();                /* a second with no frames: the idle check */
+            continue;
+        }
+        it = vq[vq_head];
+        vq[vq_head].p = NULL;
+        vq_head = (vq_head + 1) % VQ_SLOTS;
+        --vq_count;
+        vq_bytes -= it.n;
+        cfg_len = vq_cfg_len;
+        memcpy(cfg, vq_cfg, cfg_len);
+        nal = vq_nal;
+        pthread_mutex_unlock(&vq_lock);
+
+        t0 = vq_now_ms();
+        v_feed_now(it.p, it.n, nal, cfg_len ? cfg : NULL, cfg_len, it.idr);
+        took = vq_now_ms() - t0;
+        free(it.p);
+        if (took >= VQ_SLOW_MS) {
+            static uint64_t last_line;
+            uint64_t now = vq_now_ms();
+            if (now - last_line >= 5000u) {
+                v_event("decoder push took %llu ms (%s frame; %u of %u queued now; frames dropped "
+                        "so far: %lu in %lu bursts)", (unsigned long long)took,
+                        it.idr ? "key" : "normal", vq_count, (unsigned)VQ_SLOTS,
+                        vq_dropped, vq_drop_events);
+                last_line = now;
+            }
+        }
+    }
+    return NULL;
+}
+
+static pthread_once_t vq_once = PTHREAD_ONCE_INIT;
+static void vq_create(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, alt111_low_attr(), vq_thread, NULL) == 0) { pthread_detach(t); vq_started = 1; }
+    else v_event("decoder thread could not start");
+}
+/* Reached from the output worker and from SAL's teardown thread. */
+static void vq_start_once(void) { (void)pthread_once(&vq_once, vq_create); }
+
+/* THIS PROJECT: how often a lagging decoder may ask the phone for a keyframe. Every
+ * answer is a burst of several times a normal frame on the USB link that drops under
+ * load. The drive of 7 Dec had a decoder that could not keep up (helper at priority 9)
+ * and asked about every 4.6 s for minutes. Now the gap doubles from 1.5 s to 16 s while
+ * the decoder keeps falling behind, and is reset once a keyframe arrives after 30 s
+ * without an overflow. Both request sites share it. */
+static uint64_t vq_kf_last, vq_kf_gap = 1500u, vq_overflow_at;
+
+/* 1 = ask now. */
+static int now_ok_since_overflow(void)
+{
+    return !vq_overflow_at || vq_now_ms() - vq_overflow_at >= 30000u;
+}
+
+static int vq_kf_due(uint64_t now)
+{
+    if (vq_kf_last && now - vq_kf_last < vq_kf_gap) return 0;
+    vq_kf_last = now;
+    if (vq_kf_gap < 16000u) vq_kf_gap *= 2u;
+    return 1;
+}
+
+void sink_feed(const uint8_t *au, size_t n, unsigned nal_len_size,
+               const uint8_t *avcc_cfg, size_t cfg_len, unsigned idr)
+{
+    uint8_t *copy;
+    int ask = 0;
+
+    if (!au || !n || v_state < 0) return;
+    vq_start_once();
+    if (!vq_started) return;
+
+    pthread_mutex_lock(&vq_lock);
+    if (vq_need_idr && !idr) {
+        /* Waiting for a keyframe. Keep asking: one request was once never answered, and
+         * with only that one the cockpit stayed frozen for 3 minutes (4000 frames
+         * dropped) until an unrelated turn event happened to ask again -- the phone
+         * then answered in 110 ms. Backing off from 1.5 s (vq_kf_due), rate-limited log. */
+        static uint64_t last_line;
+        uint64_t now = vq_now_ms();
+        unsigned long dropped = ++vq_dropped;
+        pthread_mutex_unlock(&vq_lock);
+        if (vq_kf_due(now)) {
+            v_ask_keyframe();
+            if (now - last_line >= 10000u) {
+                last_line = now;
+                v_event("still waiting for a keyframe: asked again (frames dropped so far: %lu)",
+                        dropped);
+            }
+        }
+        return;
+    }
+    if (idr) {
+        vq_need_idr = 0;
+        if (now_ok_since_overflow()) vq_kf_gap = 1500u;
+    }
+    if (vq_count == VQ_SLOTS || vq_bytes + n > VQ_BYTES) {
+        /* The decoder is behind. Drop what is queued and restart on a keyframe. */
+        vq_overflow_at = vq_now_ms();
+        vq_dropped += vq_clear_locked();
+        ++vq_drop_events;
+        if (!idr) { ++vq_dropped; vq_need_idr = 1; ask = 1; }
+    }
+    pthread_mutex_unlock(&vq_lock);
+    if (ask) {
+        if (vq_kf_due(vq_now_ms())) {
+            v_ask_keyframe();
+            v_log("decoder behind: queue dropped, keyframe requested (dropped=%lu bursts=%lu, "
+                  "next request no sooner than %llu ms)", vq_dropped, vq_drop_events,
+                  (unsigned long long)vq_kf_gap);
+        }
+        return;
+    }
+
+    copy = (uint8_t *)malloc(n);
+    if (!copy) return;
+    memcpy(copy, au, n);
+    pthread_mutex_lock(&vq_lock);
+    if (vq_count < VQ_SLOTS && (!vq_need_idr || idr)) {
+        unsigned tail = (vq_head + vq_count) % VQ_SLOTS;
+        vq[tail].p = copy; vq[tail].n = n; vq[tail].idr = idr;
+        ++vq_count; vq_bytes += n; copy = NULL;
+        vq_nal = nal_len_size;
+        if (avcc_cfg && cfg_len && cfg_len <= sizeof(vq_cfg)) {
+            memcpy(vq_cfg, avcc_cfg, cfg_len);
+            vq_cfg_len = cfg_len;
+        }
+        pthread_cond_signal(&vq_cv);
+    }
+    pthread_mutex_unlock(&vq_lock);
+    free(copy);                                /* NULL unless it could not be queued */
+}
+
+/* Called once a second from the gen2 output thread while it is idle. The idle check
+ * itself now runs on the decoder thread; only the shipper start stays here, so detailed
+ * logging starts even before the first frame. */
+void sink_idle_tick(void)
+{
+    v_logship_kick();
+}
+
+/* From SAL's teardown hook: hand it to the decoder thread, which owns the context. */
+void sink_session_gone(void)
+{
+    vq_start_once();
+    pthread_mutex_lock(&vq_lock);
+    vq_dropped += vq_clear_locked();
+    vq_need_idr = 1;                           /* a new session starts on a keyframe */
+    vq_gone = 1;
+    pthread_cond_signal(&vq_cv);
+    pthread_mutex_unlock(&vq_lock);
+}
+

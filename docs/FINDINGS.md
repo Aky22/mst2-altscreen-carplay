@@ -1063,3 +1063,377 @@ safe area. Comparing configurations needs identical map content, which
 photographs taken minutes apart cannot give. Reading frames through the capture
 mirror on `127.0.0.1:19821` with `alt111-dump`, car stationary and route fixed,
 is the way to do it.
+
+## Second unit, iPhone 18 Pro on iOS 27.2.1: the session drops, and a wireless adapter will not connect
+
+A second car (installed 3 Dec 2026, with xPaiiN/mst2-carplay-vc also installed, which
+turns on iAP2 media library and now playing in `/tsd/var/sal/carplay/iap2.cfg`). Over a
+cable, CarPlay froze on the radio and the cockpit every one to two minutes and came back
+by itself. It was not SAL restarting: one library load across the whole log. It was the
+session being torn down:
+
+    14:23:01.537 GEN2 D2 ARM epoch=1 reason=4 ... watchdog_ms=1000
+    14:23:01.564 gen2 UI command dispatched type=4 request=4 awaiting completion
+    14:23:06.529 GEN2 TEARDOWN entry request=NULL reason=-6753 ...
+
+Six such teardowns in ten minutes, all `reason=-6753` (Apple's `kConnectionErr`, as I remember the codes). In five the phone's
+Type-111 stream had stopped about five seconds earlier, at a steady 30 fps until then,
+and the forceKeyFrame sent in between was never answered. SAL stayed responsive to the
+last: `updateFeedback` round trips of 15-120 ms right up to the drop. No crash logs on
+the phone; Waze and Apple Maps alike.
+
+With `/tsd/var/cpvc/alt-off` (library loaded, no alt screen declared) a wireless CarPlay
+adapter that had stopped working since the install connects again, and the cable drops
+stop (tested 4 Dec 2026, evening). Not SAL, the cable or the other mod, then. But
+`alt-off` removes two things at once: the declaration, and the Type-111 stream our sink
+decodes. The adapter failing at connect, before any video flows, points at the
+declaration; for the cable drops the sink is not yet excluded. `tools/disable.sh` with
+the alt screen declared (phone streams, sink off) separates them. What argues against the
+sink so far: `fail=0` in every heartbeat, and the phone's stream at a steady 30 fps until
+the moment it stopped.
+
+### Deploys that did nothing
+
+On this unit `/tmp` is on the system disk (`df /tmp` -> `/dev/hd0t177`), so it survives
+reboots, and it behaves as two layers: an FTP `STOR` over the existing
+`/tmp/libaltscreen111.so` reported `226` while the shell kept reading the 3 Dec file, and
+an FTP rename fails with `550 rename: Improper link`. `deploy.sh` then copied the stale
+file and rebooted, so two later builds never ran. Both tools now verify sizes, upload to
+`.part`, install from it, and refuse to reboot on a mismatch. Marker files in `/tmp`
+(`cpvc_off`, zoom markers) may persist across reboots on such a unit.
+
+### What the driver saw settles it: the cockpit froze first
+
+The drops come mostly while driving, far more with Waze than Apple Maps, and on several
+occasions the cockpit map froze while the radio map kept running smoothly, with the drop
+a little later. A phone that had stopped producing would freeze both. Only the Type-111
+path stalling first fits -- and our code had a way to do that:
+
+- the receiver thread takes `g2_core_lock` for every frame it reads off the phone's
+  socket (`gen2_video_submit_au`);
+- the output worker held the same lock across `vc111_feed`, the push to the decoder;
+- that push arms a 300 ms `TimerTimeout`, but the `MsgSendv` wrapper in
+  `alt111_trace.c` ran `access()` first on every 4096th IPC call in SAL, which spends
+  the armed timeout -- leaving the push unbounded.
+
+A slow decode (bigger frames in motion) held the receiver off the socket, the phone's
+alt stream stalled, and the phone dropped the session. Fixed by snapshotting what the
+push needs under the lock and pushing after the unlock, and by moving the trace flag
+checks to a once-a-second thread so the wrapper makes no kernel calls. 
+
+Driven 5 Dec 2026 with Waze: no drops -- but the cockpit refreshed about once a minute.
+With the timing lines finally on the unit:
+
+    14:21:35.1 consumer attach -> keyframe intent
+    14:21:36   STUCK vc111_feed in progress for 1009 ms
+    14:21:36.2 video AU rc=2 -> consumer reset          (gen2 queue overflow)
+    14:22:24.7 attach ... 14:22:25.6 rc=2 -> reset      (every ~50 s from here)
+
+The push takes up to 2001 ms, worst right after the stream starts, and every push still
+succeeds (`fail=0`): the 300 ms TimerTimeout does not bind on this server. Under the
+lock that stall reached the phone; outside it, it overflowed gen2's 16-frame queue
+(half a second) and the consumer came back only at the next attach. The decoder now has
+its own thread and a 12-frame buffer: `vc111_feed` copies and returns, and if the buffer
+fills, it is dropped, a keyframe is requested and frames are discarded until it arrives.
+The idle check and the session-gone teardown run on that thread too, so only it touches
+the mm-renderer context.
+
+### Drops still come with the decoder off the path (5 Dec 2026, second drive)
+
+With the decoder on its own thread: pushes fast (no `decoder push took` line at all),
+SAL's lock waits at most 28 ms -- and still four drops in twenty minutes, each the old
+signature: the phone's alt stream stops (`D2 ARM reason=4`), ~5 s later `-6753`. In that
+window the phone answers none of the forceKeyFrame commands sent for the alt display,
+while the radio map runs on. Either the phone's alt pipeline hangs by itself, or our
+receiver stops reading and the phone's sender (and that display's command handling)
+block behind it. The next build records which: the receiver's phase during any stall
+(waiting in recv vs busy elsewhere) and the bytes left unread in the socket.
+
+Also in that build: on units whose /tmp is on flash, our log and status files move to
+/dev/shmem with symlinks left in /tmp; the status file is rewritten at most once a
+second instead of every 8 frames; `RESYNC CANCEL` is logged once per cancel instead of
+~25 times a second; and the worst log and status write per minute go to events.log.
+Three gen2 queue overflows in this drive happened with the decoder fast, which points at
+the output worker stalling elsewhere -- a flash write is the candidate.
+
+### The phone's whole session goes quiet, not just the alt stream (5 Dec 2026, third drive)
+
+Three `-6753` drops in ~8 minutes. Before each one the receiver logged
+`RX waiting in recv for 1.5-1.8 s, 0 bytes unread in the socket`: it sat in `recv` with
+nothing queued, so the phone stopped sending stream 111 -- our reader did not stop.
+
+The verbose log shows more. The phone's `/feedback` keepalive (SAL's `updateFeedback`
+SessionControl call, every 2.0 s) arrived 318 times; its only gaps (17-31 s) are exactly
+the three drops, and it stops together with stream 111, ~6.5-8 s before the teardown.
+In the second drop the keepalive due at .12 was already missing at .28, when our first
+forceKeyFrame went out -- so it is not our keyframe request that silences it. Either the
+phone's whole CarPlay session stalls (it only ever happens with the alt screen declared:
+`alt-off` stops the drops), or SAL stops reading the control connection. The next build
+lists every connected TCP socket in SAL, with unread and unsent bytes, at 1 s and 4 s
+into a stall.
+
+Also: `/tmp` on this unit is not plain flash. It is a union with `/dev/shmem` on top --
+`ls` shows the same files with the same sizes in both, and a directory made in one
+appears in the other. New files land in RAM; only files left from before (on flash) sit
+underneath, which explains the two views FTP and the shell had. Our logs were in RAM
+all along. The symlink redirect of the previous build failed (`symlink` refused) after
+first unlinking each file -- deleting the previous SAL instance's log at every start --
+and is removed. The worst log write per minute was mostly 15-130 ms, once 690 ms.
+
+### The link to the phone stops carrying packets (5 Dec 2026, fourth drive)
+
+The socket census caught a drop (14:38:15 UTC). At 1.9 s and ~5 s into the stall:
+
+    [fd20 5000>51771 rx=0 tx=0] [fd23 5001>51772 rx=0 tx=220]
+    [fd27 6031>51773(111) rx=0 tx=0] [fd28 6030>51796 rx=0 tx=0]   (+ fd13, not IP: rx=70)
+
+Nothing waiting unread anywhere: SAL is not behind on any connection. But 220 bytes
+sent to the phone on port 5001 stayed unacknowledged across both snapshots (FIONWRITE
+counts sent-but-unacked bytes). A hung app on the phone still has its TCP acknowledged
+by the phone's kernel, so this is not the phone's CarPlay process stalling with the link
+healthy: the IP link itself -- USB (NCM) between unit and phone -- stopped carrying
+packets in both directions, and ~5-7 s later SAL gives up (-6753). That fits everything
+so far: only with the alt screen declared (a second video stream on the same link),
+worse while driving and with Waze (higher bitrate), and the main map keeps showing its
+last frames until the teardown.
+
+The system log rolls over within seconds (Navi), so the next build snapshots the
+network driver state (ifconfig, nicinfo per interface, netstat -an / -s) and the last
+800 system-log lines at the stall itself into /dev/shmem/mibr-stall-*.txt; collect pulls
+them along with a full sloginfo and a network snapshot.
+
+### The stall snapshot was followed by unit restarts; replaced (5 Dec 2026, fifth drive)
+
+Two more stalls, same census signature both times (no unread data anywhere; 228 and 220
+bytes to the phone on port 5001 unacknowledged): three of three now. But after each
+stall snapshot -- a shell spawned from SAL running ifconfig and `sloginfo | tail -800`,
+7-12 s each -- the unit restarted ~40-60 s later. Two of two, and no restarts in four
+earlier drives with the same stalls, so the spawn is treated as the cause; the
+mechanism is unknown (the snapshot files were in RAM and went with the reboot). This
+unit has no `nicinfo` or `netstat` either. Removed; each census now reads every up
+interface's packet, error and drop counters in-process (getifaddrs, looked up with
+dlsym so a missing symbol cannot stop the library loading). The two censuses per stall
+give the delta. No phone-link interface appeared in `ifconfig -a` taken after the
+drive, so it may exist only while the phone is connected.
+
+### At 20 fps the link stalls are gone; the freeze was our keyframe wait (5 Dec 2026, sixth drive)
+
+With `mibr-carplay111-fps` = 20: two logged rides (~28 min), not one stream-111 stall --
+no `RX waiting`, no `SOCKETS` line -- against three in eight minutes at 30 fps. That
+supports the load explanation: the USB link stalls when the second video stream pushes
+the total too high. The one `-6753` (end of ride 2) came 5 s after the main stream was
+torn down and set up again (`reason=0`, then `setUpStreams 110`), not after a stall.
+
+Ride 2's cockpit was frozen for minutes for a different reason. The decoder thread fell
+behind once (pushes of 2-4 s), dropped its queue and asked for a keyframe; that request
+(forceKeyFrame at .069) never completed, and `vc111_feed` then discarded every frame
+waiting for a keyframe without asking again. The phone sent none for ~3 minutes
+(`source_idrs` stuck at 9; 104 -> 4008 frames dropped; `sent` +12 in three minutes)
+until a turn event made gen2 ask -- answered in 110 ms. Now the wait re-asks every 1.5 s.
+
+xPaiiN/mst2-carplay-vc reads iAP2 now-playing metadata (and cover art), which travels
+over the same USB link; it is not a second path for video.
+
+Correction from the driver: after the turn the cockpit showed one frame and froze
+again. The log agrees -- each time a keyframe arrived, the next decoder push blocked
+for ~2 s (2007 ms twice), the 12-slot queue (0.6 s at 20 fps) overflowed, was dropped,
+and the wait for a keyframe began again. Re-asking alone would make that a slideshow,
+so the queue now holds ~3 s (64 frames / 8 MiB): a 2 s hiccup becomes a short lag. The
+slow-push line now says whether the slow frame was a keyframe and how full the queue
+is. Why the renderer blocks for 2 s is still open.
+
+### The USB link breaks at the NCM level before each stall (6 Dec 2026)
+
+20 fps, three link stalls in two minutes (09:31:46, 09:32:23, 09:33:47 local), each
+followed by `-6753`. One began less than a second after the stream connected, so lower
+fps reduces them but does not remove them.
+
+The interface counters settle which side goes quiet. On `carplay0` (the phone link)
+between the two censuses of the first stall, ~3 s apart: **in +1 packet**, out +3, and
+no input errors or drops. Nothing arrives from the phone, and the head unit's network
+layer reports no loss.
+
+The full system log shows why: the USB NCM driver logs `ncm_bulkout_cbf() NTH16
+mismatch` (severity 2) -- a USB transfer whose NCM header does not validate. These come
+in bursts right before every stall: 08:31:38/:41/:44 before the 08:31:44 stall,
+08:32:21 before 08:32:22, and twenty between 08:33:28 and :44 before 08:33:45 (UTC). The
+stable 20 fps drive of 5 Dec had 55 of them in nine minutes without a stall. So the link
+below TCP is damaging or truncating transfers; a few are survived, a dense burst kills
+the link for seconds, and SAL drops the session. CPU was 60-100% with CarPlay up (44-46%
+without), but the third stall came at 60-87%, so CPU alone does not explain it.
+
+Open: whether stock CarPlay (`alt-off`) shows these errors too. If it does, the link
+was marginal before (cable, port, the car's USB hub, or the head unit's NCM driver with
+iOS 27) and the cockpit stream only pushes it over the edge; if not, our stream causes
+them. Gen2 frame-queue resets now also go to events.log, so a broken cockpit picture
+(seen after a 90-degree turn, in a ride whose verbose log the reboot wiped) can be
+traced; collect prints the NCM errors per minute.
+
+### Lighter on the head unit: thread priority, no flash writes in the video path, opt-in resolution (6 Dec 2026)
+
+Three changes, from a review of upstream's approach:
+
+- **Our threads run below SAL's.** They inherited SAL's priority (10, round-robin) and
+  competed with it while the CPU sat at 60-100%. Every thread we create now gets SAL's
+  priority minus one, same policy, set at creation from one attribute object computed in
+  the constructor (SAL's thread). `events.log` says `thread priority: ours N, SAL's thread M`.
+  `/tsd/var/cpvc/mibr-alt111-thread-prio` holding 1..63 sets it outright; `0` restores
+  inheriting. QNX mutexes inherit priority, so SAL waiting on our core lock still lifts us.
+- **No flash writes from the video path.** `events.log` is on `/tsd` (flash), and every
+  event was a stat + fopen + append there on the calling thread -- decoder thread, output
+  worker, receiver. Now the caller copies the line into a 64-line ring and a writer thread
+  of ours appends it; a full ring drops and counts, never waits. Only inside SAL: the
+  library is also preloaded into SAL's children, which must stay single-threaded (fork()
+  fails in a multithreaded process on QNX 6.5), so there the old direct write remains.
+  The other files we write (`/tmp/...`) are in RAM.
+- **Opt-in lower resolution.** `/tsd/var/cpvc/mibr-carplay111-scale` holding 50..99
+  declares that percentage of 1010x376 (even numbers; physical size unchanged; safe-area
+  files stay in native pixels and are scaled). 80 gives 808x300, a third fewer pixels for
+  the phone to encode and push. Untested: whether the head unit scales the smaller picture
+  up to the full cockpit window, or shows it smaller.
+
+### Baseline: with `alt-off`, no drops and the wireless adapter works (7 Dec 2026)
+
+A full drive with the alt screen not declared (`alt-off`, build 2187f0f): no drops, no
+freezes, and the wireless CarPlay adapter connected and ran. No logs were collected, so
+whether the NCM `NTH16 mismatch` errors occur at all without stream 111 is still open --
+but the cable, port and phone carry stock CarPlay fine, and the failures (drops, and the
+adapter refusing) come with declaring and streaming the alt screen. What is left to tune
+is our stream's load: fps (20 helped), resolution (`mibr-carplay111-scale`), and our
+share of the head unit's CPU (threads now below SAL, flash writes off the video path).
+
+### Lower priority froze SAL; scaled picture garbled (7 Dec 2026)
+
+Build e27848e, 20 fps: smooth for 8-10 minutes, then SAL froze with no warning (radio
+and cockpit both stopped), CarPlay restarted, and 1-2 minutes later the whole unit
+rebooted. No logs collected. The new default in that build -- our threads one step
+below SAL's -- is the likely cause: QNX scheduling is strict, the CPU runs at 60-100%
+with CarPlay up, so a thread below SAL's can get no CPU for long stretches, and SAL waits
+on ours outside a mutex (`stop_alt_receiver()` joins the receiver from SAL's session
+setup/teardown; a join does not lift the joined thread). The lower priority is now
+opt-in again (`mibr-alt111-thread-prio`, absent = inherit as before). The async
+events.log writer stays.
+
+With `mibr-carplay111-scale` = 80 (808x300) the cockpit picture was garbled. The decoder
+descriptor still said 1024x384 -- which is 1010x376 rounded up to whole 16-pixel
+macroblocks, the only reason the full-size stream decoded. A scaled stream now gets its
+own size rounded the same way (816x304 for 80%).
+
+### Scaled stream black: the input URL still said 1024x384 (7 Dec 2026)
+
+With the cockpit helper working, `mibr-carplay111-scale` at 50 and at 80 gave a black
+cockpit. The picture size reaches the decoder twice: in the input URL
+(`video.width/height` from the configuration file, 1024x384) and in the subtype-2
+descriptor. The previous build changed only the descriptor (816x304 for 80%), so the two
+disagreed; before that, both said 1024x384 for an 808x300 stream and the picture was
+garbled.
+
+Both now take the **coded size from the stream's own SPS** (macroblocks x 16; the crop to
+the visible size is in the SPS and the decoder applies it), logged as
+`stream coded size WxH (from its SPS)` in `cpvc_111.log`. A native stream gives 1024x384,
+the same as before. Parser: `include/alt111_sps.h`, host test `tools/test-sps-size.c`.
+
+Unrelated to the missing pixel: that is the *output window* (`dstw=1023`), one column of
+the stock map left visible so composition and capture keep running
+([ARCHITECTURE.md](ARCHITECTURE.md)). It does not depend on the stream's size.
+
+### Helper at priority 9 starved the decoder; keyframe requests every 4.6 s (7 Dec 2026)
+
+Drive with the working helper (`unit-logs/sal-diag-20261207-123155`), helper one step below
+SAL (9):
+
+| session | decoder throughput (`heartbeat sent=`) |
+|---|---|
+| in-SAL sink, priority 10 (6 Dec, for comparison) | +1200 per minute (20 fps) |
+| helper, native | picture only after 3 min, then +608, +246 |
+| helper, 80 % | +204 to +210 (about 3.4 fps), pushes 1.0-1.7 s each |
+| helper, 50 % | never past "waiting for a keyframe" |
+
+The decoder's messages run in mm-renderer at the sender's priority; with CarPlay up the
+CPU is busy at 10, so at 9 it got the leftovers. The 64-frame queue overflowed every 4-5 s
+and every overflow asked the phone for a keyframe -- about 60 `forceKeyFrame` in five
+minutes, each a burst on the USB link that stalls under load (the 1.5-2.5 s
+`RX waiting ... 0 bytes` stalls are in every session again).
+
+Changes: the helper runs at SAL's priority by default (`cockpit-helper-prio` still
+overrides) -- safe there, since nothing in SAL waits on it. A lagging decoder's keyframe
+requests back off from 1.5 s to 16 s, reset once a keyframe arrives 30 s after the last
+overflow. The scaled-stream results above are confounded by the starvation; retest 80 at
+priority 10 before drawing conclusions about the resolution.
+
+Scale is read once per SAL start: the drive's end was still at 80 % although the file
+said 50.
+
+### Helper at priority 10: 20 fps, no keyframe storm; the drop came from iAP2 (7 Dec 2026)
+
+`unit-logs/sal-diag-20261207-131046`, build 529eb1d.
+
+- **Decoder:** 1190-1209 frames a minute in both sessions, the first one at 50 % scale
+  (504x188, coded 512x192) -- so 50 % decodes fine once the helper is not starved.
+  0 `forceKeyFrame` in the hook log, no `decoder behind`, no `RX waiting` stall.
+- **One real drop, 12:06:36 UTC.** No stream stall, no NCM error (one NTH16 at 12:08, after
+  it); the `/feedback` keepalives ran every 2 s up to 250 ms before the teardown. The system
+  log names the cause:
+  ```
+  IAP2Service  updateLocationInformation - Device timed out.
+  CarPlayConnector  connection state=SalConnectionState::FailedIAP2Hangs
+  CarPlayConnector  actionStopIAP2 -> killAll() ... terminate <iap2 process>
+  ```
+  SAL sends the car's position to the phone over iAP2 (the phone asks for GPGGA/GPRMC every
+  250 ms and PASCD every 20 ms). The phone did not answer one update in time, SAL declared
+  iAP2 hung, killed it, and the session went (-6753). The 6 Dec drive has the same line 9
+  times. Whether it also happens with `alt-off` is the open question: if it does not, the
+  second video stream is loading the phone or the shared USB link enough to delay iAP2.
+  The iAP2 process's own log is lost with it (the restarted one overwrites it).
+  (The 12:10:51 disconnect was the phone being unplugged.)
+- **Every cockpit frame dropped by mm-renderer after decoding:** from the moment the
+  helper's context exists, `VideoCard1:PostBuffer behind MediaClock by -200000..-250000
+  ... DROPPING FRAMES!` -- 1200 a minute, every frame. Earlier drives (sink inside SAL)
+  had 86-207 such lines per collect. The PTS is the push time, so decode latency alone makes
+  a frame late. Opt-in test: `pts-lead-ms` (0..2000, default 0) sets the PTS that far
+  ahead.
+
+### 80 % scale drive: the lead never reached the 80 % sessions; late drops are per context (8 Dec 2026)
+
+`unit-logs/sal-diag-20261208-123434`, build 577b34a. Times UTC. slog and the hook log cover
+only the last SAL start (11:22:40); earlier sessions are known from `events.log` alone.
+
+- **The 300 ms lead applied to one session only.** `PTS lead 300 ms (was 0)` is logged at
+  10:17:46 (100 % scale). The GEM "cockpit ON" button rebooted the unit at 10:25:56 and the
+  lead file was `/tmp/cpvc_pts-lead-ms`, which a reboot clears; `/tsd/var/cpvc/` has no
+  `pts-lead-ms`. Every 80 % session (816x304 coded) ran with lead 0. A lead of 0 was never
+  logged, which hid this; the helper now logs the lead it starts with, and the diag bundle
+  prints the lead and scale files.
+- **Late drops come per mm-renderer context, not from CPU.** 11:24:13-11:26:46: 1746
+  `DROPPING FRAMES` in about 2.5 min, about 13 of every 20 frames, so the map looked laggy.
+  Lateness p50 63 ms, p90 82 ms, p99 160 ms, max 310 ms. After the reconnect, the same
+  helper and lead 0 with *higher* CPU load (56 % → 80 %) gave about 26 drops in 7 min.
+  The offset is fixed for the life of a context, which fits a MediaClock anchored on a
+  frame that arrived late. A lead of 200-300 ms covers the whole spread. The display's
+  composition counter (heartbeat `counter`, 830 → 1850 a minute) follows the drops; it
+  does not cause them.
+- **Drop 11:26:46 was the phone suspending USB, not iAP2.** `io-usb-dcd ... DEVICE_SUSPEND_REQUEST`
+  / `USB device suspend` came first, then `-6722 kTimeoutErr` and session -6753. There was no
+  `Device timed out` / `FailedIAP2Hangs` and no stream-111 stall before it. Speed was 10 km/h.
+  The session was back 45 s later (11:27:31).
+- **Drop 11:34:41 was end of drive.** The car was parked (2 cm/s). Someone touched the head
+  unit and left the CarPlay canvas (`Take Screen: Carplay canvas was left`), then the phone
+  sent `[AirPlay] Teardown` at 11:34:39.
+- **Unexplained full unit reset at about 11:22:15.** The user did not restart it, and the
+  ignition was most likely on (in traffic). 10:10-10:13 were the deploy's restarts and
+  10:25:56 the GEM "cockpit ON" button (which logs a line first); there is no GEM line before
+  11:22:40. SAL came back with pid 536648, the same pid as at the 11:13:35 boot. Last
+  activity before it: a 4.7 s stream-111 stall at 11:15:51 (the phone sent nothing), and the
+  last line in any log at 11:16:37. The hook logs only while there is CarPlay traffic, so
+  this cannot tell an idle unit from a hung one, and slog and the hook log were lost with
+  the reset. An earlier drive with our threads one step below SAL froze SAL and the unit
+  rebooted a minute later, so a starved or hung system can end in a reset.
+  Added: a **black box** (`/tsd/var/cpvc/blackbox-sal` and `blackbox-helper`, one 192-byte
+  record each, overwritten every 10 s from the event-writer thread: wall time, uptime, pid,
+  CPU %, state). The next SAL start logs both as `black box: ...`, with how many seconds
+  before the boot each one was last written. Also a **CPU guard** in the helper: it runs at
+  SAL's priority, so a busy loop there would starve everything below it until the 180 s
+  application watchdog resets the unit. It exits after 10 s running at 85 % of a CPU or more,
+  and logs a per-minute CPU baseline while video flows.
+- **Stream-111 RX stalls without a drop:** 10:21:27, 10:24:06 and 11:15:53, each about 4.5-4.9 s
+  with 0 bytes in the socket (the phone sent nothing), and the session survived.
