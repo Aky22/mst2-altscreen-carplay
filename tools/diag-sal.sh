@@ -68,6 +68,7 @@ echo '== crash dumps'
 ls -l /var/dumps /tsd/var/dumps /tmp/*.core /var/log 2>/dev/null | tail -20
 echo '== HMI jar and cluster config'
 ls -l /tsd/hmi/HMI/jar/NavActiveIgnore.jar; ls -l /tsd/var/cpvc/ 2>/dev/null
+for f in /tmp/cpvc_pts-lead-ms /tsd/var/cpvc/pts-lead-ms /tsd/var/cpvc/mibr-carplay111-scale; do [ -f \$f ] && echo \$f = \`cat \$f\`; done
 echo '== /tmp and /dev/shmem files of ours'
 ls -l /tmp/altscreen111.log /tmp/cpvc_111.log /tmp/mibr-* /dev/shmem/ 2>/dev/null
 echo '== system log, filtered'

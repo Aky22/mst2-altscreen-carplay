@@ -1392,3 +1392,32 @@ said 50.
   had 86-207 such lines per collect. The PTS is the push time, so decode latency alone makes
   a frame late. Opt-in test: `pts-lead-ms` (0..2000, default 0) sets the PTS that far
   ahead.
+
+### 80 % scale drive: the lead never reached the 80 % sessions; late drops are per context (8 Dec 2026)
+
+`unit-logs/sal-diag-20261208-123434`, build 577b34a. Times UTC. slog and the hook log cover
+only the last SAL start (11:22:40); earlier sessions are known from `events.log` alone.
+
+- **The 300 ms lead applied to one session only.** `PTS lead 300 ms (was 0)` is logged at
+  10:17:46 (100 % scale). The GEM "cockpit ON" button rebooted the unit at 10:25:56 and the
+  lead file was `/tmp/cpvc_pts-lead-ms`, which a reboot clears; `/tsd/var/cpvc/` has no
+  `pts-lead-ms`. Every 80 % session (816x304 coded) ran with lead 0. A lead of 0 was never
+  logged, which hid this; the helper now logs the lead it starts with, and the diag bundle
+  prints the lead and scale files.
+- **Late drops come per mm-renderer context, not from CPU.** 11:24:13-11:26:46: 1746
+  `DROPPING FRAMES` in about 2.5 min, about 13 of every 20 frames, so the map looked laggy.
+  Lateness p50 63 ms, p90 82 ms, p99 160 ms, max 310 ms. After the reconnect, the same
+  helper and lead 0 with *higher* CPU load (56 % → 80 %) gave about 26 drops in 7 min.
+  The offset is fixed for the life of a context, which fits a MediaClock anchored on a
+  frame that arrived late. A lead of 200-300 ms covers the whole spread. The display's
+  composition counter (heartbeat `counter`, 830 → 1850 a minute) follows the drops; it
+  does not cause them.
+- **Drop 11:26:46 was the phone suspending USB, not iAP2.** `io-usb-dcd ... DEVICE_SUSPEND_REQUEST`
+  / `USB device suspend` came first, then `-6722 kTimeoutErr` and session -6753. There was no
+  `Device timed out` / `FailedIAP2Hangs` and no stream-111 stall before it. Speed was 10 km/h.
+  The session was back 45 s later (11:27:31).
+- **Drop 11:34:41 was end of drive.** The car was parked (2 cm/s). Someone touched the head
+  unit and left the CarPlay canvas (`Take Screen: Carplay canvas was left`), then the phone
+  sent `[AirPlay] Teardown` at 11:34:39.
+- **Stream-111 RX stalls without a drop:** 10:21:27, 10:24:06 and 11:15:53, each about 4.5-4.9 s
+  with 0 bytes in the socket (the phone sent nothing), and the session survived.

@@ -948,6 +948,7 @@ static uint64_t v_pts_lead_us(void)
     if (!at || now - at >= 5) {
         const char *p = v_pick(V_PTSLEAD, V_PTSLEAD_P);
         unsigned v = 0;
+        int first = !at;
         at = now;
         if (p) {
             FILE *f = fopen(p, "r");
@@ -956,7 +957,12 @@ static uint64_t v_pts_lead_us(void)
                 fclose(f);
             }
         }
-        if (v != ms) v_event("PTS lead %u ms (was %u)", v, ms);
+        /* Log the first reading even when it is 0: a drive analysed afterwards must be
+         * able to tell "no lead" from "lead not logged" (a /tmp lead file is lost at reboot). */
+        if (first)
+            v_event("PTS lead %u ms at stream start (%s)", v, p ? p : "no lead file");
+        else if (v != ms)
+            v_event("PTS lead %u ms (was %u)", v, ms);
         ms = v;
     }
     return (uint64_t)ms * 1000u;
